@@ -1,51 +1,68 @@
-{{- $scratchKey := "helpers/randomCover/queue" -}}
-{{- $queue := .Scratch.Get $scratchKey | default (slice) -}}
-{{- if lt (len $queue) 1 -}}
-  {{- $imageExts := slice ".webp" ".jpg" ".jpeg" ".png" ".gif" ".avif" ".svg" ".bmp" -}}
-  {{- $covers := slice -}}
-  {{- range hugo.Data.covers -}}
-    {{- $entry := strings.TrimSpace (printf "%v" .) -}}
-    {{- if not $entry -}}
-      {{- continue -}}
+{{- $imageExts := slice ".webp" ".jpg" ".jpeg" ".png" ".gif" ".avif" ".svg" ".bmp" -}}
+{{- $covers := slice -}}
+{{- range hugo.Data.covers -}}
+  {{- $entry := strings.TrimSpace (printf "%v" .) -}}
+  {{- if not $entry -}}
+    {{- continue -}}
+  {{- end -}}
+  {{- if or (hasPrefix $entry "http://") (hasPrefix $entry "https://") (hasPrefix $entry "//") -}}
+    {{- $covers = $covers | append $entry -}}
+  {{- else -}}
+    {{- $normalized := replace $entry "\\" "/" -}}
+    {{- $rel := $normalized | strings.TrimPrefix "/" | strings.TrimPrefix "static/" | strings.TrimSuffix "/" -}}
+    {{- $fsPath := cond (ne $rel "") (path.Join "static" $rel) "static" -}}
+    {{- $isDir := false -}}
+    {{- if fileExists $fsPath -}}
+      {{- $isDir = (os.Stat $fsPath).IsDir -}}
     {{- end -}}
-    {{- if or (hasPrefix $entry "http://") (hasPrefix $entry "https://") (hasPrefix $entry "//") -}}
-      {{- $covers = $covers | append $entry -}}
-    {{- else -}}
-      {{- $normalized := replace $entry "\\" "/" -}}
-      {{- $rel := $normalized | strings.TrimPrefix "/" | strings.TrimPrefix "static/" | strings.TrimSuffix "/" -}}
-      {{- $fsPath := cond (ne $rel "") (path.Join "static" $rel) "static" -}}
-      {{- $isDir := false -}}
-      {{- if fileExists $fsPath -}}
-        {{- $isDir = (os.Stat $fsPath).IsDir -}}
-      {{- end -}}
-      {{- if $isDir -}}
-        {{- range os.ReadDir $fsPath -}}
-          {{- if not .IsDir -}}
-            {{- $ext := lower (path.Ext .Name) -}}
-            {{- if in $imageExts $ext -}}
-              {{- $webPath := cond (ne $rel "") (printf "%s/%s" $rel .Name) .Name -}}
-              {{- $covers = $covers | append $webPath -}}
-            {{- end -}}
+    {{- if $isDir -}}
+      {{- range os.ReadDir $fsPath -}}
+        {{- if not .IsDir -}}
+          {{- $ext := lower (path.Ext .Name) -}}
+          {{- if in $imageExts $ext -}}
+            {{- $webPath := cond (ne $rel "") (printf "%s/%s" $rel .Name) .Name -}}
+            {{- $covers = $covers | append $webPath -}}
           {{- end -}}
         {{- end -}}
-      {{- else if not (hasSuffix $normalized "/") -}}
-        {{- if ne $rel "" -}}
-          {{- $covers = $covers | append $rel -}}
-        {{- end -}}
-      {{- else -}}
-        {{- warnf "randomCover: local cover directory not found: %s (resolved to %s)" $entry $fsPath -}}
       {{- end -}}
+    {{- else if not (hasSuffix $normalized "/") -}}
+      {{- if ne $rel "" -}}
+        {{- $covers = $covers | append $rel -}}
+      {{- end -}}
+    {{- else -}}
+      {{- warnf "randomCover: local cover directory not found: %s (resolved to %s)" $entry $fsPath -}}
     {{- end -}}
   {{- end -}}
-  {{- $covers = $covers | uniq -}}
-  {{- if gt (len $covers) 0 -}}
-    {{- $queue = shuffle $covers -}}
+{{- end -}}
+{{- $covers = $covers | uniq -}}
+
+{{- /*
+  Select uniformly at random from the minimum-count cover group:
+  1. Never-picked covers (count == 0) are always prioritized first.
+  2. When all covers share the same count, all covers form the candidate pool.
+  3. When counts differ, higher-count covers are excluded and only the lowest-count group is sampled.
+*/ -}}
+{{- $store := .Store -}}
+{{- with .Site.Home -}}
+  {{- $store = .Store -}}
+{{- end -}}
+
+{{- $minCount := -1 -}}
+{{- $candidates := slice -}}
+{{- range $c := $covers -}}
+  {{- $countKey := printf "helpers/randomCover/count/%s" $c -}}
+  {{- $count := int ($store.Get $countKey | default 0) -}}
+  {{- if or (eq $minCount -1) (lt $count $minCount) -}}
+    {{- $minCount = $count -}}
+    {{- $candidates = slice $c -}}
+  {{- else if eq $count $minCount -}}
+    {{- $candidates = $candidates | append $c -}}
   {{- end -}}
 {{- end -}}
+
 {{- $cover := "" -}}
-{{- if gt (len $queue) 0 -}}
-  {{- $cover = index $queue 0 -}}
-  {{- $nextQueue := cond (gt (len $queue) 1) (after 1 $queue) (slice) -}}
-  {{- .Scratch.Set $scratchKey $nextQueue -}}
+{{- if gt (len $candidates) 0 -}}
+  {{- $cover = index (shuffle $candidates) 0 -}}
+  {{- $store.Add (printf "helpers/randomCover/count/%s" $cover) 1 -}}
 {{- end -}}
 {{- return $cover -}}
