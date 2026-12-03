@@ -1,0 +1,51 @@
+{{- $scratchKey := "helpers/randomCover/queue" -}}
+{{- $queue := .Scratch.Get $scratchKey | default (slice) -}}
+{{- if lt (len $queue) 1 -}}
+  {{- $imageExts := slice ".webp" ".jpg" ".jpeg" ".png" ".gif" ".avif" ".svg" ".bmp" -}}
+  {{- $covers := slice -}}
+  {{- range hugo.Data.covers -}}
+    {{- $entry := strings.TrimSpace (printf "%v" .) -}}
+    {{- if not $entry -}}
+      {{- continue -}}
+    {{- end -}}
+    {{- if or (hasPrefix $entry "http://") (hasPrefix $entry "https://") (hasPrefix $entry "//") -}}
+      {{- $covers = $covers | append $entry -}}
+    {{- else -}}
+      {{- $normalized := replace $entry "\\" "/" -}}
+      {{- $rel := $normalized | strings.TrimPrefix "/" | strings.TrimPrefix "static/" | strings.TrimSuffix "/" -}}
+      {{- $fsPath := cond (ne $rel "") (path.Join "static" $rel) "static" -}}
+      {{- $isDir := false -}}
+      {{- if fileExists $fsPath -}}
+        {{- $isDir = (os.Stat $fsPath).IsDir -}}
+      {{- end -}}
+      {{- if $isDir -}}
+        {{- range os.ReadDir $fsPath -}}
+          {{- if not .IsDir -}}
+            {{- $ext := lower (path.Ext .Name) -}}
+            {{- if in $imageExts $ext -}}
+              {{- $webPath := cond (ne $rel "") (printf "%s/%s" $rel .Name) .Name -}}
+              {{- $covers = $covers | append $webPath -}}
+            {{- end -}}
+          {{- end -}}
+        {{- end -}}
+      {{- else if not (hasSuffix $normalized "/") -}}
+        {{- if ne $rel "" -}}
+          {{- $covers = $covers | append $rel -}}
+        {{- end -}}
+      {{- else -}}
+        {{- warnf "randomCover: local cover directory not found: %s (resolved to %s)" $entry $fsPath -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $covers = $covers | uniq -}}
+  {{- if gt (len $covers) 0 -}}
+    {{- $queue = shuffle $covers -}}
+  {{- end -}}
+{{- end -}}
+{{- $cover := "" -}}
+{{- if gt (len $queue) 0 -}}
+  {{- $cover = index $queue 0 -}}
+  {{- $nextQueue := cond (gt (len $queue) 1) (after 1 $queue) (slice) -}}
+  {{- .Scratch.Set $scratchKey $nextQueue -}}
+{{- end -}}
+{{- return $cover -}}

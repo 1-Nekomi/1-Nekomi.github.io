@@ -1,42 +1,5 @@
-- https://1-Nekomi.github.io/images/cover/1.webp
-- https://1-Nekomi.github.io/images/cover/2.webp
-- https://1-Nekomi.github.io/images/cover/3.webp
-- https://1-Nekomi.github.io/images/cover/4.webp
-- https://1-Nekomi.github.io/images/cover/5.webp
-- https://1-Nekomi.github.io/images/cover/6.webp
-- https://1-Nekomi.github.io/images/cover/7.webp
-- https://1-Nekomi.github.io/images/cover/8.webp
-- https://1-Nekomi.github.io/images/cover/9.webp
-- https://1-Nekomi.github.io/images/cover/10.webp
-- https://1-Nekomi.github.io/images/cover/11.webp
-- https://1-Nekomi.github.io/images/cover/12.webp
-- https://1-Nekomi.github.io/images/cover/13.webp
-- https://1-Nekomi.github.io/images/cover/14.webp
-- https://1-Nekomi.github.io/images/cover/15.webp
-- https://1-Nekomi.github.io/images/cover/16.webp
-- https://1-Nekomi.github.io/images/cover/17.webp
-- https://1-Nekomi.github.io/images/cover/18.webp
-- https://1-Nekomi.github.io/images/cover/19.webp
-- https://1-Nekomi.github.io/images/cover/20.webp
-- https://1-Nekomi.github.io/images/cover/21.webp
-- https://1-Nekomi.github.io/images/cover/22.webp
-- https://1-Nekomi.github.io/images/cover/23.webp
-- https://1-Nekomi.github.io/images/cover/24.webp
-- https://1-Nekomi.github.io/images/cover/25.webp
-- https://1-Nekomi.github.io/images/cover/26.webp
-- https://1-Nekomi.github.io/images/cover/27.webp
-- https://1-Nekomi.github.io/images/cover/28.webp
-- https://1-Nekomi.github.io/images/cover/29.webp
-- https://1-Nekomi.github.io/images/cover/30.webp
-- https://1-Nekomi.github.io/images/cover/31.webp
-- https://1-Nekomi.github.io/images/cover/32.webp
-- https://1-Nekomi.github.io/images/cover/33.webp
-- https://1-Nekomi.github.io/images/cover/34.webp
-- https://1-Nekomi.github.io/images/cover/35.webp
-- https://1-Nekomi.github.io/images/cover/36.webp
-- https://1-Nekomi.github.io/images/cover/37.webp
-- https://1-Nekomi.github.io/images/cover/38.webp
-- https://1-Nekomi.github.io/images/cover/39.webp
-- https://1-Nekomi.github.io/images/cover/40.webp
-- https://1-Nekomi.github.io/images/cover/41.webp
-- https://1-Nekomi.github.io/images/cover/42.webp
+# 支持本地目录自动索引（对应 static/ 下的路径）、单张本地图片路径及远程 URL，均按列表格式写入：
+# - /images/cover/
+# - /images/cover/1.webp
+# - https://example.com/cover.webp
+- /images/cover/
