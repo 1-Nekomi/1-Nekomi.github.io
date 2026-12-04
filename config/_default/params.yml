@@ -75,6 +75,87 @@ banner_srcset:
     - src: "images/banner.webp"
       media: "(min-width: 800px)"
 
+# Dynamic Video Background (动态视频背景)
+video_bg:
+  enable: true
+  # 随机选取视频背景（默认开启）；设为 false 时使用 default 指定的 id 或索引
+  random: true
+  # 切换到其他页面/模块（进入文章、切换菜单栏、分类、分页等）时，自动随机切换到与上一次不同的背景（默认开启）
+  random_on_navigate: true
+  default: "bg1"
+  # 移动端是否关闭视频播放（true 时仅显示适配裁剪后的静态 poster）
+  disable_on_mobile: false
+  # 是否在 Banner 右下角显示极简「暂停/播放」与「切换背景」控制按钮
+  controls: true
+  # 自动将 H264 路径片段替换为 AV1 路径片段（若单条配置了 av1 字段则优先使用手动值）
+  av1_replace:
+    enable: true
+    from: "/H264/"
+    to: "/AV1/"
+  # 播放中途卡顿/等待缓冲超过该毫秒数后，平滑切回静态 poster；缓冲完成后自动恢复播放
+  stall_fallback_ms: 400
+  # 起播前最少预缓冲秒数（快网可提前放行，短循环视频自动按比例封顶）
+  min_start_buffer_sec: 3.0
+  # 卡顿后暂停攒缓冲的基础恢复水位（秒）；连续卡顿会自动阶梯拉高，避免播 0.5 秒又立刻卡顿
+  resume_buffer_sec: 6.0
+  # 是否在当前视频稳定/缓冲充足后，自动按切换顺序在后台预先缓冲其余全部背景视频（切换零等待、回切不重下）
+  preload_all: true
+  # 移动端是否关闭其余背景视频的后台预缓冲（设为 true 可节省移动流量与内存）
+  preload_disable_on_mobile: false
+  # 切换背景时的渐进淡入淡出过渡时长（毫秒，默认 750）
+  transition_ms: 750
+  # 视频列表：src 支持远程链接（如 https://blog-asset.nekomi.com.cn/video/H264/bg1.mp4）或本地路径（如 /video/H264/bg1.mp4）
+  # poster 位于 static/poster/ 下；position / mobile_position 用于确保不同分辨率下始终聚焦核心人物与场景
+  items:
+    - id: "bg1"
+      name: "纳西妲 · 秋千"
+      poster: "poster/bg1.webp"
+      src: "https://blog-asset.nekomi.com.cn/video/H264/bg1.mp4"
+      position: "46% 52%"
+      mobile_position: "46% 48%"
+      av1_meta:
+        width: 3440
+        height: 1440
+        framerate: 60
+        bitrate: 2000000
+        codecs: "av01.0.13M.10"
+    - id: "bg2"
+      name: "纳西妲 · 梦境"
+      poster: "poster/bg2.webp"
+      src: "https://blog-asset.nekomi.com.cn/video/H264/bg2.mp4"
+      position: "51% 48%"
+      mobile_position: "52% 46%"
+      av1_meta:
+        width: 3440
+        height: 1440
+        framerate: 60
+        bitrate: 1600000
+        codecs: "av01.0.13M.10"
+    - id: "bg3"
+      name: "纳西妲与派蒙 · 兰那罗"
+      poster: "poster/bg3.webp"
+      src: "https://blog-asset.nekomi.com.cn/video/H264/bg3.mp4"
+      position: "52% 36%"
+      mobile_position: "52% 42%"
+      av1_meta:
+        width: 3840
+        height: 2160
+        framerate: 60
+        bitrate: 3400000
+        codecs: "av01.0.13M.10"
+    - id: "bg4"
+      name: "纳西妲 · 兰那罗森林"
+      poster: "poster/bg4.webp"
+      src: "https://blog-asset.nekomi.com.cn/video/H264/bg4.mp4"
+      position: "47% 35%"
+      mobile_position: "46% 42%"
+      av1_meta:
+        width: 3840
+        height: 2160
+        framerate: 60
+        bitrate: 3600000
+        codecs: "av01.0.13M.10"
+
 avatar: "me.webp"
 
 # Control the display of the post cover

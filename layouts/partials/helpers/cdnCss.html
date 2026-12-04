@@ -1,0 +1,27 @@
+{{- $items := . -}}
+{{- $ctx := index $items "ctx" -}}
+{{- $name := index $items "name" -}}
+{{- $item := index $items "item" -}}
+{{- $async := index $items "async" -}}
+
+{{- if and (eq $name "aplayer") (not $item) -}}
+  {{- /* Use bundled local APlayer CSS to prevent unstyled giant SVG fallback when external CDN fails */ -}}
+  <link rel="stylesheet" href="{{ "resources/aplayer@1.10.1/dist/APlayer.min.css" | relURL }}" />
+{{- else -}}
+  {{- if not $item -}}
+    {{- $css := hugo.Data.vendor.css -}}
+    {{- $item = index $css $name -}}
+  {{- end -}}
+
+  {{- $base := dict
+    "raw" $item
+    "src" (index (partial "helpers/vendorCdn.html" (dict "item" $item "ctx" $ctx.Site)) 0)
+    "integrity" (index (partial "helpers/vendorCdnIntegrity.html" (dict "item" $item)) 0)
+  -}}
+
+  {{- if $async -}}
+    {{- partial "helpers/asyncCss.html" $base -}}
+  {{- else -}}
+    {{- partial "helpers/css.html" $base -}}
+  {{- end -}}
+{{- end -}}

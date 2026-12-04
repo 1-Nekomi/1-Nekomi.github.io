@@ -1,0 +1,144 @@
+{{- $ctx := .ctx -}}
+{{- $hidden := .hidden | default false -}}
+{{- $cfg := $ctx.Site.Params.video_bg -}}
+{{- if and $cfg $cfg.enable $cfg.items (gt (len $cfg.items) 0) -}}
+  {{- $controls := true -}}
+  {{- if isset $cfg "controls" -}}
+    {{- $controls = $cfg.controls -}}
+  {{- end -}}
+
+  <div
+    id="header-video-bg"
+    class="video-bg-container{{ if $hidden }} is-hidden{{ end }}"
+    aria-hidden="true"
+    data-state="poster"
+    data-codec="poster"
+  >
+    <img
+      id="video-bg-poster"
+      class="video-bg-poster"
+      alt=""
+      fetchpriority="high"
+      decoding="async"
+    />
+    <div class="video-bg-poster-fallback"></div>
+    <img
+      id="video-bg-poster-leaving"
+      class="video-bg-poster-leaving"
+      alt=""
+      decoding="sync"
+    />
+    <video
+      id="video-bg-player"
+      class="video-bg-player is-active-player"
+      muted
+      loop
+      playsinline
+      webkit-playsinline="true"
+      x5-playsinline="true"
+      x5-video-player-type="h5"
+      preload="auto"
+      disablepictureinpicture
+      disableremoteplayback
+    ></video>
+    <div class="video-bg-scrim"></div>
+  </div>
+  <script>
+    (function () {
+      var cfg = window.__VIDEO_BG_CONFIG__;
+      var box = document.getElementById("header-video-bg");
+      var poster = document.getElementById("video-bg-poster");
+      if (!cfg || !cfg.items || !cfg.items.length || !box || !poster) return;
+      if (box.classList.contains("is-hidden")) return;
+      var items = cfg.items;
+      var idx = 0;
+      var shouldRandomInit = Boolean(cfg.random);
+      if (!shouldRandomInit && cfg.randomOnNavigate !== false && document.referrer) {
+        try {
+          var refUrl = new URL(document.referrer);
+          var normPath = function (p) {
+            var s = (p || "/").replace(/\/index\.html$/i, "/");
+            return s.length > 1 && s.endsWith("/") ? s.slice(0, -1) : s;
+          };
+          if (
+            refUrl.origin === window.location.origin &&
+            normPath(refUrl.pathname) !== normPath(window.location.pathname)
+          ) {
+            shouldRandomInit = true;
+          }
+        } catch (e) {}
+      }
+      if (shouldRandomInit && items.length > 1) {
+        var lastId = "";
+        try {
+          lastId = sessionStorage.getItem("reimu_video_bg_last_id") || "";
+        } catch (e) {}
+        var pool = [];
+        for (var i = 0; i < items.length; i++) {
+          if (items[i].id !== lastId) pool.push(i);
+        }
+        var target = pool.length ? pool : items.map(function (_, k) { return k; });
+        idx = target[Math.floor(Math.random() * target.length)];
+      } else if (cfg.default !== undefined && cfg.default !== "") {
+        var key = String(cfg.default);
+        for (var j = 0; j < items.length; j++) {
+          if (String(items[j].id) === key || String(j) === key) {
+            idx = j;
+            break;
+          }
+        }
+      }
+      var chosen = items[idx] || items[0];
+      window.__VIDEO_BG_INIT_INDEX__ = idx;
+      try {
+        sessionStorage.setItem("reimu_video_bg_last_id", String(chosen.id || idx));
+      } catch (e) {}
+      box.style.setProperty("--video-bg-pos", chosen.position || "50% 45%");
+      box.style.setProperty("--video-bg-pos-mobile", chosen.mobilePosition || chosen.position || "50% 45%");
+      if (chosen.poster) {
+        poster.src = chosen.poster;
+      }
+    })();
+  </script>
+  {{- if $controls -}}
+    <div
+      id="video-bg-controls"
+      class="video-bg-controls{{ if $hidden }} is-hidden{{ end }}"
+      role="group"
+      aria-label="Background video controls"
+    >
+      <button
+        type="button"
+        id="video-bg-toggle"
+        class="video-bg-btn"
+        aria-label="Pause background video"
+        title="暂停动态背景"
+        data-paused="false"
+      >
+        <svg class="icon-pause" viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true">
+          <rect x="6" y="5" width="4" height="14" rx="1.2"></rect>
+          <rect x="14" y="5" width="4" height="14" rx="1.2"></rect>
+        </svg>
+        <svg class="icon-play" viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true">
+          <path d="M8 5.14v13.72a1 1 0 0 0 1.52.85l10.68-6.86a1 1 0 0 0 0-1.7L9.52 4.29A1 1 0 0 0 8 5.14z"></path>
+        </svg>
+      </button>
+      {{- if gt (len $cfg.items) 1 -}}
+        <button
+          type="button"
+          id="video-bg-next"
+          class="video-bg-btn"
+          aria-label="Switch background"
+          title="切换背景"
+        >
+          <svg class="icon-next" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="23 4 23 10 17 10"></polyline>
+            <polyline points="1 20 1 14 7 14"></polyline>
+            <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10"></path>
+            <path d="M20.49 15a9 9 0 0 1-14.85 3.36L1 14"></path>
+          </svg>
+        </button>
+      {{- end -}}
+    </div>
+  {{- end -}}
+{{- end -}}

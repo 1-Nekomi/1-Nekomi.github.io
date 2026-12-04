@@ -1,0 +1,431 @@
+// Dynamic Video Background Styles (覆写增强 Reimu 顶部 Banner)
+{{ $cfg := .Site.Params.video_bg }}
+{{ $defaultItem := index $cfg.items 0 }}
+{{ $defaultKey := string ($cfg.default | default "") }}
+{{ range $index, $item := $cfg.items }}
+  {{ if and $defaultKey (or (eq (string ($item.id | default "")) $defaultKey) (eq (string $index) $defaultKey)) }}
+    {{ $defaultItem = $item }}
+  {{ end }}
+{{ end }}
+{{ $fallbackPoster := $defaultItem.poster | default .Site.Params.banner }}
+{{ $fallbackPosition := $defaultItem.position | default "50% 45%" }}
+
+#header.video-bg-active {
+  height: clamp(420px, 44vh, 580px);
+  min-height: 420px;
+
+  @media screen and (max-width: 959px) {
+    height: clamp(360px, 40vh, 460px);
+    min-height: 360px;
+  }
+
+  @media screen and (max-width: 767px) {
+    height: clamp(270px, 34vh, 340px);
+    min-height: 270px;
+  }
+
+  > img[data-video-bg-slot="true"] {
+    display: none !important;
+  }
+
+  #header-outer {
+    z-index: 1;
+  }
+
+  #logo {
+    text-shadow:
+      0 2px 10px rgba(0, 0, 0, 0.58),
+      0 0 18px rgba(0, 0, 0, 0.3);
+  }
+
+  #subtitle {
+    text-shadow:
+      0 1px 6px rgba(0, 0, 0, 0.78),
+      0 0 14px rgba(0, 0, 0, 0.45);
+  }
+}
+
+#header .video-bg-container {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 165%;
+  z-index: -2;
+  overflow: hidden;
+  pointer-events: none;
+  user-select: none;
+  background: var(--color-background);
+  -webkit-mask-image: linear-gradient(
+    to top,
+    transparent 0%,
+    rgba(255, 255, 255, 0.45) 18%,
+    #fff 42%
+  );
+  mask-image: linear-gradient(
+    to top,
+    transparent 0%,
+    rgba(255, 255, 255, 0.45) 18%,
+    #fff 42%
+  );
+  transition: opacity 0.35s ease;
+
+  @media screen and (max-width: 959px) {
+    height: 120%;
+    -webkit-mask-image: linear-gradient(
+      to top,
+      transparent 0%,
+      rgba(255, 255, 255, 0.5) 15%,
+      #fff 36%
+    );
+    mask-image: linear-gradient(
+      to top,
+      transparent 0%,
+      rgba(255, 255, 255, 0.5) 15%,
+      #fff 36%
+    );
+  }
+
+  @media screen and (max-width: 767px) {
+    height: 105%;
+    -webkit-mask-image: linear-gradient(to top, transparent 0%, #fff 18%);
+    mask-image: linear-gradient(to top, transparent 0%, #fff 18%);
+  }
+
+  &.is-hidden {
+    display: none !important;
+  }
+
+  // Explicitly override theme `#header img` rule so poster & video align pixel-for-pixel
+  .video-bg-poster,
+  .video-bg-poster-fallback,
+  .video-bg-poster-leaving,
+  .video-bg-player {
+    position: absolute;
+    inset: 0;
+    top: 0;
+    left: 0;
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    display: block;
+    object-fit: cover;
+    object-position: var(--slot-pos, var(--video-bg-pos, 50% 45%));
+    -webkit-mask: none;
+    mask: none;
+    -webkit-mask-image: none;
+    mask-image: none;
+    user-select: none;
+    pointer-events: none;
+    transform: translateZ(0);
+
+    @media screen and (max-width: 767px) {
+      object-position: var(
+        --slot-pos-mobile,
+        var(--slot-pos, var(--video-bg-pos-mobile, var(--video-bg-pos, 50% 45%)))
+      );
+    }
+  }
+
+  .video-bg-poster-fallback {
+    display: none;
+    z-index: 1;
+    background-size: cover;
+    background-position: {{ $fallbackPosition }};
+
+    @media screen and (max-width: 767px) {
+      background-position: {{ $defaultItem.mobile_position | default $fallbackPosition }};
+    }
+  }
+
+  {{ with $fallbackPoster }}
+  {{ $posterURL := . }}
+  {{ if and (not (strings.HasPrefix . "/")) (not (urls.Parse .).IsAbs) }}
+    {{ $posterURL = printf "../%s" . }}
+  {{ end }}
+  &:not(.is-hidden) .video-bg-poster:not([src]) + .video-bg-poster-fallback {
+    display: block;
+    // Local poster paths are relative to the published css/ directory.
+    background-image: url({{ printf "%q" $posterURL }});
+  }
+  {{ end }}
+
+  .video-bg-poster {
+    z-index: 2;
+    opacity: 1;
+    transition: filter 0.5s ease;
+
+    &:not([src]) {
+      display: none;
+    }
+  }
+
+  .video-bg-poster-leaving {
+    z-index: 4;
+    opacity: 0;
+    visibility: hidden;
+    will-change: opacity;
+    transition:
+      opacity var(--video-bg-transition, 750ms) cubic-bezier(0.4, 0, 0.2, 1),
+      filter 0.5s ease;
+
+    &:not([src]) {
+      display: none;
+    }
+
+    &.is-leaving {
+      visibility: visible;
+      opacity: 1;
+      transition: filter 0.5s ease;
+    }
+
+    &.is-leaving.is-fading-out {
+      opacity: 0;
+      transition:
+        opacity var(--video-bg-transition, 750ms) cubic-bezier(0.4, 0, 0.2, 1),
+        filter 0.5s ease;
+    }
+  }
+
+  .video-bg-player {
+    z-index: 3;
+    opacity: 0;
+    visibility: hidden;
+    will-change: opacity;
+    transition:
+      opacity 0.55s cubic-bezier(0.4, 0, 0.2, 1),
+      filter 0.5s ease;
+
+    &.is-active-player {
+      visibility: visible;
+    }
+
+    &.is-leaving {
+      z-index: 4;
+      visibility: visible;
+      opacity: 1;
+      transition: filter 0.5s ease;
+    }
+
+    &.is-leaving.is-fading-out {
+      opacity: 0;
+      transition:
+        opacity var(--video-bg-transition, 750ms) cubic-bezier(0.4, 0, 0.2, 1),
+        filter 0.5s ease;
+    }
+  }
+
+  &.is-crossfade-preparing .video-bg-player.is-active-player {
+    transition: filter 0.5s ease;
+  }
+
+  &.is-playing .video-bg-player.is-active-player {
+    opacity: 1;
+  }
+
+  .video-bg-scrim {
+    position: absolute;
+    inset: 0;
+    z-index: 5;
+    pointer-events: none;
+    background: linear-gradient(
+      to bottom,
+      rgba(0, 0, 0, 0.16) 0%,
+      rgba(0, 0, 0, 0.08) 42%,
+      rgba(0, 0, 0, 0.02) 72%,
+      transparent 100%
+    );
+    transition: background 0.5s ease;
+  }
+}
+
+[data-theme="dark"] {
+  #header .video-bg-container {
+    .video-bg-poster,
+    .video-bg-poster-fallback,
+    .video-bg-poster-leaving,
+    .video-bg-player {
+      filter: brightness(72%);
+    }
+
+    .video-bg-scrim {
+      background: linear-gradient(
+        to bottom,
+        rgba(0, 0, 0, 0.32) 0%,
+        rgba(0, 0, 0, 0.18) 45%,
+        rgba(0, 0, 0, 0.06) 75%,
+        transparent 100%
+      );
+    }
+  }
+}
+
+// Minimalist corner controls
+#header .video-bg-controls {
+  position: absolute;
+  right: 20px;
+  bottom: 16px;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  pointer-events: auto;
+  opacity: 0.86;
+  transition: opacity 0.25s ease;
+
+  &:hover {
+    opacity: 1;
+  }
+
+  &.is-hidden {
+    display: none !important;
+  }
+
+  @media screen and (max-width: 767px) {
+    right: 12px;
+    bottom: 12px;
+    gap: 6px;
+  }
+}
+
+#header .video-bg-btn {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.42);
+  background: rgba(255, 255, 255, 0.62);
+  color: var(--red-0);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.14);
+  cursor: var(--cursor-pointer) !important;
+  transition:
+    transform 0.2s ease,
+    background 0.25s ease,
+    color 0.25s ease,
+    border-color 0.25s ease,
+    box-shadow 0.25s ease;
+  outline: none;
+
+  svg {
+    width: 16px;
+    height: 16px;
+    max-width: 16px;
+    max-height: 16px;
+    flex-shrink: 0;
+  }
+
+  @media screen and (max-width: 767px) {
+    width: 30px;
+    height: 30px;
+
+    svg {
+      width: 14px;
+      height: 14px;
+      max-width: 14px;
+      max-height: 14px;
+    }
+  }
+
+  &:hover {
+    background: rgba(255, 255, 255, 0.92);
+    color: var(--red-1);
+    transform: scale(1.07);
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.2);
+  }
+
+  &:active {
+    transform: scale(0.95);
+  }
+
+  &:focus-visible {
+    box-shadow: 0 0 0 2px var(--red-1);
+  }
+
+  &.is-hidden {
+    display: none !important;
+  }
+
+  .icon-play {
+    display: none;
+  }
+
+  .icon-pause {
+    display: block;
+  }
+
+  &[data-paused="true"] {
+    .icon-play {
+      display: block;
+    }
+
+    .icon-pause {
+      display: none;
+    }
+  }
+
+  &.is-buffering {
+    border-color: var(--red-2);
+    animation: video-bg-pulse 1.4s ease-in-out infinite;
+  }
+
+  &.is-spinning .icon-next {
+    animation: video-bg-spin 0.45s cubic-bezier(0.4, 0, 0.2, 1);
+  }
+}
+
+[data-theme="dark"] #header .video-bg-btn {
+  border-color: rgba(255, 255, 255, 0.2);
+  background: rgba(30, 34, 42, 0.68);
+  color: var(--red-2);
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.36);
+
+  &:hover {
+    background: rgba(42, 48, 58, 0.92);
+    color: #fff;
+  }
+}
+
+@keyframes video-bg-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes video-bg-pulse {
+  0%,
+  100% {
+    opacity: 0.72;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #header .video-bg-container .video-bg-player,
+  #header .video-bg-container .video-bg-poster,
+  #header .video-bg-container .video-bg-poster-leaving,
+  #header .video-bg-btn {
+    transition: none !important;
+    animation: none !important;
+  }
+}
+
+// Defensive guard: prevent unsized APlayer play/control SVGs from ever blowing up
+meting-js .aplayer-button svg,
+meting-js .aplayer-icon-play svg,
+meting-js .aplayer-icon-back svg,
+meting-js .aplayer-icon-forward svg,
+.aplayer .aplayer-button svg,
+.aplayer .aplayer-icon-play svg {
+  max-width: 24px;
+  max-height: 24px;
+}

@@ -1,0 +1,137 @@
+{{- $cfg := .Site.Params.video_bg -}}
+{{- if and $cfg $cfg.enable $cfg.items (gt (len $cfg.items) 0) -}}
+  {{- $av1Replace := $cfg.av1_replace | default dict -}}
+  {{- $av1ReplaceEnable := true -}}
+  {{- if isset $av1Replace "enable" -}}
+    {{- $av1ReplaceEnable = $av1Replace.enable -}}
+  {{- end -}}
+  {{- $av1From := $av1Replace.from | default "/H264/" -}}
+  {{- $av1To := $av1Replace.to | default "/AV1/" -}}
+  {{- $av1FromTrimmed := strings.TrimPrefix "/" $av1From -}}
+  {{- $av1ToTrimmed := strings.TrimPrefix "/" $av1To -}}
+
+  {{- /* URLs in the inline JSON are not rewritten by Hugo's HTML URL pass. */ -}}
+  {{- $items := slice -}}
+  {{- range $idx, $item := $cfg.items -}}
+    {{- $id := $item.id | default (printf "bg%d" (add $idx 1)) -}}
+    {{- $name := $item.name | default $id -}}
+    {{- $posterRaw := $item.poster | default "" -}}
+    {{- $poster := "" -}}
+    {{- if $posterRaw -}}
+      {{- $poster = $posterRaw | absURL -}}
+    {{- end -}}
+
+    {{- $srcRaw := $item.src | default "" -}}
+    {{- $h264 := "" -}}
+    {{- if $srcRaw -}}
+      {{- $h264 = $srcRaw | absURL -}}
+    {{- end -}}
+
+    {{- $av1Raw := $item.av1 | default "" -}}
+    {{- $av1 := "" -}}
+    {{- if $av1Raw -}}
+      {{- $av1 = $av1Raw | absURL -}}
+    {{- else if and $av1ReplaceEnable $srcRaw -}}
+      {{- if strings.Contains $srcRaw $av1From -}}
+        {{- $av1 = (replace $srcRaw $av1From $av1To) | absURL -}}
+      {{- else if and (ne $av1FromTrimmed "") (hasPrefix $srcRaw $av1FromTrimmed) -}}
+        {{- $av1 = (printf "%s%s" $av1ToTrimmed (strings.TrimPrefix $av1FromTrimmed $srcRaw)) | absURL -}}
+      {{- end -}}
+    {{- end -}}
+
+    {{- $pos := $item.position | default "50% 45%" -}}
+    {{- $mobilePos := $item.mobile_position | default $pos -}}
+    {{- $meta := $item.av1_meta | default dict -}}
+    {{- $av1Meta := dict
+      "width" (int ($meta.width | default 3840))
+      "height" (int ($meta.height | default 2160))
+      "framerate" (int ($meta.framerate | default 60))
+      "bitrate" (int ($meta.bitrate | default 3000000))
+      "codecs" ($meta.codecs | default "av01.0.13M.10")
+    -}}
+
+    {{- $items = $items | append (dict
+      "id" $id
+      "name" $name
+      "poster" $poster
+      "h264" $h264
+      "av1" $av1
+      "position" $pos
+      "mobilePosition" $mobilePos
+      "av1Meta" $av1Meta
+    ) -}}
+  {{- end -}}
+
+  {{- $random := true -}}
+  {{- if isset $cfg "random" -}}
+    {{- $random = $cfg.random -}}
+  {{- end -}}
+  {{- $randomOnNavigate := true -}}
+  {{- if isset $cfg "random_on_navigate" -}}
+    {{- $randomOnNavigate = $cfg.random_on_navigate -}}
+  {{- end -}}
+  {{- $controls := true -}}
+  {{- if isset $cfg "controls" -}}
+    {{- $controls = $cfg.controls -}}
+  {{- end -}}
+
+  {{- $preloadAll := true -}}
+  {{- if isset $cfg "preload_all" -}}
+    {{- $preloadAll = $cfg.preload_all -}}
+  {{- end -}}
+
+  {{- $transitionMs := 750 -}}
+  {{- if isset $cfg "transition_ms" -}}
+    {{- $transitionMs = int $cfg.transition_ms -}}
+  {{- end -}}
+
+  {{- $jsConfig := dict
+    "enable" true
+    "random" $random
+    "randomOnNavigate" $randomOnNavigate
+    "default" ($cfg.default | default "")
+    "disableOnMobile" ($cfg.disable_on_mobile | default false)
+    "controls" $controls
+    "stallFallbackMs" (int ($cfg.stall_fallback_ms | default 400))
+    "minStartBufferSec" (float ($cfg.min_start_buffer_sec | default 3.0))
+    "resumeBufferSec" (float ($cfg.resume_buffer_sec | default 6.0))
+    "preloadAll" $preloadAll
+    "preloadDisableOnMobile" ($cfg.preload_disable_on_mobile | default false)
+    "transitionMs" $transitionMs
+    "items" $items
+  -}}
+
+  {{- $siteURL := urls.Parse .Site.BaseURL -}}
+  {{- $preconnectHosts := slice -}}
+  {{- range $items -}}
+    {{- range (slice .h264 .av1) -}}
+      {{- if or (hasPrefix . "https://") (hasPrefix . "http://") -}}
+        {{- $u := urls.Parse . -}}
+        {{- if and $u.Scheme $u.Host (or (ne $u.Scheme $siteURL.Scheme) (ne $u.Host $siteURL.Host)) -}}
+          {{- $origin := printf "%s://%s" $u.Scheme $u.Host -}}
+          {{- $preconnectHosts = $preconnectHosts | append $origin -}}
+        {{- end -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+  {{- range ($preconnectHosts | uniq) -}}
+    <link rel="dns-prefetch" href="{{ . }}" />
+    <link rel="preconnect" href="{{ . }}" />
+  {{- end -}}
+
+  {{- partial "helpers/scss.html" (dict "source" "css/video-bg.scss" "temp" "video-bg.scss" "target" "css/video-bg.css" "ctx" .) -}}
+  <script>
+    window.__VIDEO_BG_CONFIG__ = JSON.parse({{ $jsConfig | jsonify }});
+  </script>
+  {{- with resources.Get "js/video-bg.ts" -}}
+    {{- if eq hugo.Environment "development" -}}
+      {{- with . | js.Build (dict "targetPath" "js/video-bg.js") -}}
+        <script src="{{ .RelPermalink }}" defer></script>
+      {{- end -}}
+    {{- else -}}
+      {{- with . | js.Build (dict "minify" true "targetPath" "js/video-bg.js") | fingerprint -}}
+        <script src="{{ .RelPermalink }}" integrity="{{ .Data.Integrity }}" crossorigin="anonymous" defer></script>
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
