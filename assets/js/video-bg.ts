@@ -29,15 +29,25 @@ interface VideoBgConfig {
   resumeBufferSec?: number;
   preloadAll?: boolean;
   preloadDisableOnMobile?: boolean;
+  cacheWorkerUrl?: string;
   transitionMs?: number;
   items: VideoBgItem[];
 }
 
 type CodecKind = "av1" | "h264";
 type VisualState = "poster" | "buffering" | "playing" | "paused";
-type SlotStatus = "idle" | "resolving" | "loading" | "ready" | "error";
+type SlotStatus = "idle" | "resolving" | "loading" | "warm" | "ready" | "error";
+type SlotErrorReason = "media-error" | "decode-stall" | "network-timeout";
 
-const MEDIA_NO_PROGRESS_TIMEOUT_MS = 12_000;
+const MEDIA_NETWORK_NO_PROGRESS_TIMEOUT_MS = 25_000;
+const MEDIA_DECODE_STALL_TIMEOUT_MS = 8_000;
+const MEDIA_PRELOAD_IDLE_GRACE_MS = 1_200;
+const MEDIA_PRELOAD_NO_PROGRESS_GRACE_MS = 3_000;
+const BG_TIMEOUT_RETRY_COOLDOWN_MS = 30_000;
+const SWITCH_RESUME_BUFFER_SEC = 1;
+const BUFFER_EDGE_TOLERANCE_SEC = 0.05;
+const PLAYED_VIDEO_CACHE_NAME = "reimu-played-backgrounds-v1";
+const PLAYED_VIDEO_EXPIRY_HEADER = "X-Reimu-Video-Cache-Expires";
 
 interface SourceCandidate {
   codec: CodecKind;
@@ -48,7 +58,8 @@ interface BufferInfo {
   ahead: number;
   bufferedEnd: number;
   duration: number;
-  nearEnd: boolean;
+  full: boolean;
+  fallbackTime: number | null;
   pct: number;
 }
 
@@ -60,17 +71,17 @@ interface VideoSlot {
   candidateIdx: number;
   codec: CodecKind | "poster";
   status: SlotStatus;
-  startedAt: number;
   lastBufferedEnd: number;
   lastBufferGrowAt: number;
   fillRate: number;
   canPlayThrough: boolean;
-  suspended: boolean;
   hasPlayedOnce: boolean;
-  kickedFetchForMobile: boolean;
   stallCount: number;
   lastKnownTime: number;
   loadToken: number;
+  preloadRetryAfter: number;
+  networkRetryCount: number;
+  cachedMediaUrl?: string;
 }
 
 interface NetworkInformationLike {
@@ -84,6 +95,7 @@ declare global {
     __VIDEO_BG_CONFIG__?: VideoBgConfig;
     __VIDEO_BG_INIT_INDEX__?: number;
     __videoBgController?: VideoBackgroundController;
+    __bootVideoBackground?: () => void;
   }
 }
 
@@ -167,6 +179,53 @@ function createPoolVideoElement(item: VideoBgItem): HTMLVideoElement {
   return v;
 }
 
+class PlayedVideoCache {
+  private registration?: Promise<ServiceWorkerRegistration>;
+  private requested = new Set<string>();
+
+  constructor(private workerUrl: string) {}
+
+  async read(candidates: readonly SourceCandidate[]) {
+    try {
+      for (const [index, { url }] of candidates.entries()) {
+        const response = await caches.match(url, { cacheName: PLAYED_VIDEO_CACHE_NAME });
+        if (response && Number(response.headers.get(PLAYED_VIDEO_EXPIRY_HEADER)) > Date.now()) {
+          return { index, data: await response.blob() };
+        }
+      }
+    } catch {
+      // Keep using the original video URL if site storage is unavailable.
+    }
+  }
+
+  remember(url: string): void {
+    if (this.requested.has(url)) return;
+    this.requested.add(url);
+    this.registration ??= navigator.serviceWorker.register(this.workerUrl);
+    void this.registration.then((registration) => {
+      const worker = registration.active ?? registration.installing ?? registration.waiting;
+      if (!worker) return;
+
+      const send = () => {
+        if (worker.state === "activated") {
+          worker.postMessage({ type: "cache-played-background", url });
+        } else if (worker.state !== "redundant") {
+          return;
+        }
+        worker.removeEventListener("statechange", send);
+      };
+      worker.addEventListener("statechange", send);
+      send();
+    }).catch(() => {
+      // A registration failure only disables caching for the current visit.
+    });
+  }
+
+  discard(url: string): void {
+    void caches.open(PLAYED_VIDEO_CACHE_NAME).then((cache) => cache.delete(url)).catch(() => {});
+  }
+}
+
 class VideoBackgroundController {
   private config: VideoBgConfig;
   private header: HTMLElement;
@@ -197,12 +256,16 @@ class VideoBackgroundController {
   private isOutOfView = false;
   private isHoldingForBuffer = false;
   private holdStartedAt = 0;
+  private decodeWaitStartedAt = 0;
+  private bufferTargetCap = Infinity;
   private postersPreloaded = false;
   private lastRouteKey = "";
 
   private av1DisabledForSession = false;
+  private av1VerifiedForSession = false;
   private forcedCodec: CodecKind | null = null;
   private av1SupportCache = new Map<string, boolean>();
+  private playedVideoCache?: PlayedVideoCache;
 
   private stallTimer: number | null = null;
   private bufferPollTimer: number | null = null;
@@ -220,6 +283,14 @@ class VideoBackgroundController {
     initialVideo: HTMLVideoElement,
   ) {
     this.config = config;
+    if (
+      config.cacheWorkerUrl &&
+      window.isSecureContext &&
+      "caches" in window &&
+      "serviceWorker" in navigator
+    ) {
+      this.playedVideoCache = new PlayedVideoCache(config.cacheWorkerUrl);
+    }
     this.header = header;
     this.container = container;
     this.posterImg = posterImg;
@@ -338,17 +409,16 @@ class VideoBackgroundController {
         candidateIdx: 0,
         codec: "poster",
         status: "idle",
-        startedAt: 0,
         lastBufferedEnd: 0,
         lastBufferGrowAt: 0,
         fillRate: 0,
         canPlayThrough: false,
-        suspended: false,
         hasPlayedOnce: false,
-        kickedFetchForMobile: false,
         stallCount: 0,
         lastKnownTime: 0,
         loadToken: 0,
+        preloadRetryAfter: 0,
+        networkRetryCount: 0,
       };
 
       this.bindSlotEvents(slot);
@@ -367,7 +437,7 @@ class VideoBackgroundController {
     return Boolean(this.config.disableOnMobile && this.isMobileDevice());
   }
 
-  private shouldSaveBandwidthOrMotion(): boolean {
+  private shouldLimitPreloading(): boolean {
     if (this.reducedMotionMq.matches) return true;
     const conn = getConnection();
     if (!conn) return false;
@@ -399,13 +469,60 @@ class VideoBackgroundController {
     if (
       this.isHiddenByCustomBanner ||
       this.isManuallyPaused ||
-      this.isTabHidden ||
-      this.isOutOfView
+      this.isTabHidden
     ) {
       return false;
     }
-    if (this.shouldSaveBandwidthOrMotion()) return false;
+    if (this.shouldLimitPreloading()) return false;
     return true;
+  }
+
+  private hasDecodedFrame(video: HTMLVideoElement): boolean {
+    return video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA;
+  }
+
+  private hasPlayableBuffer(
+    slot: VideoSlot,
+    info: BufferInfo,
+    minAhead: number,
+  ): boolean {
+    const v = slot.video;
+    if (!this.hasDecodedFrame(v)) return false;
+    if (info.full) return true;
+    if (
+      v.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA &&
+      info.ahead >= minAhead
+    ) {
+      return true;
+    }
+    // Chromium often keeps paused/hidden high-resolution AV1 videos at
+    // HAVE_CURRENT_DATA (2) even after buffering many seconds of media.
+    // Once a frame is decoded and enough bytes are buffered ahead, calling
+    // play() wakes decoding cleanly instead of deadlocking on the poster.
+    return info.ahead >= Math.max(minAhead, 1.5);
+  }
+
+  private parkSlotDownload(slot: VideoSlot): void {
+    slot.loadToken += 1;
+    slot.status = "idle";
+    slot.codec = "poster";
+    slot.lastBufferedEnd = 0;
+    slot.lastBufferGrowAt = 0;
+    slot.fillRate = 0;
+    slot.canPlayThrough = false;
+    slot.hasPlayedOnce = false;
+    slot.stallCount = 0;
+    slot.lastKnownTime = 0;
+    slot.networkRetryCount = 0;
+
+    if (!slot.video.paused) {
+      slot.video.pause();
+    }
+    if (slot.video.getAttribute("src")) {
+      slot.video.removeAttribute("src");
+      slot.video.load();
+    }
+    this.releaseCachedMedia(slot);
   }
 
   private getSlotBufferInfo(slot: VideoSlot): BufferInfo {
@@ -414,25 +531,38 @@ class VideoBackgroundController {
     const duration =
       Number.isFinite(v.duration) && v.duration > 0 ? v.duration : 0;
     let bufferedEnd = 0;
+    let bufferedSeconds = 0;
+    let longestRange = 0;
+    let fallbackTime: number | null = null;
+    let full = false;
 
-    try {
-      const ranges = v.buffered;
-      for (let i = 0; i < ranges.length; i++) {
-        const start = ranges.start(i);
-        const end = ranges.end(i);
-        if (start <= ct + 0.35 && end >= ct) {
-          bufferedEnd = Math.max(bufferedEnd, end);
-        }
+    const ranges = v.buffered;
+    for (let i = 0; i < ranges.length; i++) {
+      const start = ranges.start(i);
+      const end = ranges.end(i);
+      const length = end - start;
+      bufferedSeconds += length;
+      if (start <= ct + BUFFER_EDGE_TOLERANCE_SEC && end >= ct) {
+        bufferedEnd = Math.max(bufferedEnd, end);
       }
-    } catch {
-      // Ignore transient buffered range errors
+      if (length >= SWITCH_RESUME_BUFFER_SEC && length > longestRange) {
+        longestRange = length;
+        fallbackTime = start;
+      }
+      if (
+        duration > 0 &&
+        start <= BUFFER_EDGE_TOLERANCE_SEC &&
+        end >= duration - BUFFER_EDGE_TOLERANCE_SEC
+      ) {
+        full = true;
+      }
     }
 
     const ahead = Math.max(0, bufferedEnd - ct);
-    const nearEnd = duration > 0 && bufferedEnd >= duration - 0.35;
-    const pct =
-      duration > 0 ? Math.min(100, Math.round((bufferedEnd / duration) * 100)) : 0;
-    return { ahead, bufferedEnd, duration, nearEnd, pct };
+    const pct = duration > 0
+      ? Math.min(99, Math.round((bufferedSeconds / duration) * 100))
+      : 0;
+    return { ahead, bufferedEnd, duration, full, fallbackTime, pct: full ? 100 : pct };
   }
 
   private updateSlotBufferMetrics(slot: VideoSlot): BufferInfo {
@@ -447,9 +577,11 @@ class VideoBackgroundController {
       }
       slot.lastBufferedEnd = info.bufferedEnd;
       slot.lastBufferGrowAt = now;
-      slot.suspended = false;
+    } else if (info.bufferedEnd < slot.lastBufferedEnd) {
+      // The browser can shrink or evict a range while the element is inactive.
+      slot.lastBufferedEnd = info.bufferedEnd;
     }
-    if (info.nearEnd && slot.status === "loading") {
+    if (info.full && (slot.status === "loading" || slot.status === "warm")) {
       slot.status = "ready";
       this.updatePreloadAttribute();
     }
@@ -476,26 +608,24 @@ class VideoBackgroundController {
     } else if (slot.stallCount === 2) {
       target = resumeBase * 2;
     } else {
-      target = remaining;
+      // Cap resume target so long videos never deadlock if the browser
+      // suspends paused buffering before reaching 100%.
+      target = Math.min(resumeBase * 2.5, remaining);
     }
     return Math.min(target, remaining);
   }
 
   private updatePreloadAttribute(): void {
     const readyCount = this.slots.filter((s) => {
-      if (s.status === "ready") return true;
+      if (s.status === "idle" || s.status === "error") return false;
       const info = this.getSlotBufferInfo(s);
-      return (
-        info.nearEnd ||
-        (s.video.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA &&
-          info.ahead >= 3)
-      );
+      return this.hasPlayableBuffer(s, info, 2);
     }).length;
     this.container.dataset.preloaded = `${readyCount}/${this.slots.length}`;
   }
 
   private preloadAllPosters(): void {
-    if (this.postersPreloaded || this.shouldSaveBandwidthOrMotion()) return;
+    if (this.postersPreloaded || this.shouldLimitPreloading()) return;
     this.postersPreloaded = true;
     for (const slot of this.slots) {
       if (slot.index === this.currentIndex || !slot.item.poster) continue;
@@ -606,21 +736,25 @@ class VideoBackgroundController {
   private isActiveSlotComfortable(): boolean {
     const active = this.activeSlot;
     if (!active) return false;
+    if (active.status === "error") return true;
     const info = this.updateSlotBufferMetrics(active);
-    if (info.nearEnd) return true;
+
+    const netIdle =
+      active.video.networkState === HTMLMediaElement.NETWORK_IDLE;
+
+    if (this.isOutOfView) {
+      return info.full || netIdle;
+    }
+
     if (this.visualState !== "playing" || this.isHoldingForBuffer) {
       return false;
     }
-    if (
-      (active.canPlayThrough && info.ahead >= 4) ||
+
+    return (
+      info.full ||
+      (info.ahead >= 4 && (netIdle || active.canPlayThrough)) ||
       (info.ahead >= 6 && active.fillRate >= 1.15)
-    ) {
-      return true;
-    }
-    if (active.suspended && info.ahead >= 3) {
-      return true;
-    }
-    return false;
+    );
   }
 
   private tickPreloadQueue(): void {
@@ -631,48 +765,30 @@ class VideoBackgroundController {
     }
 
     const now = Date.now();
-    let inFlight: VideoSlot | null = null;
+    let hasRetryPending = false;
 
     // Evaluate any currently background-loading inactive slot
     for (const slot of this.slots) {
       if (slot.index === this.currentIndex) continue;
-      if (slot.status === "resolving") {
-        inFlight = slot;
-        break;
-      }
+      if (slot.status === "resolving") return;
       if (slot.status === "loading") {
         const info = this.updateSlotBufferMetrics(slot);
-        const hasFuture =
-          slot.video.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA;
-        const doneBuffering =
-          info.nearEnd ||
-          (hasFuture &&
-            info.ahead >= 4 &&
-            (slot.suspended || now - slot.lastBufferGrowAt >= 3000)) ||
-          (now - slot.startedAt >= 25000 &&
-            slot.video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA);
-
-        if (doneBuffering) {
-          slot.status = "ready";
-          this.updatePreloadAttribute();
+        const v = slot.video;
+        if (slot.status !== "loading") continue;
+        const noProgressFor = now - slot.lastBufferGrowAt;
+        if (
+          (v.networkState === HTMLMediaElement.NETWORK_IDLE &&
+            noProgressFor >= MEDIA_PRELOAD_IDLE_GRACE_MS) ||
+          noProgressFor >= MEDIA_NETWORK_NO_PROGRESS_TIMEOUT_MS
+        ) {
+          // Let the queue advance even when an inactive download stops growing.
+          // Keep the element and its ranges for the next foreground activation.
+          slot.status = this.hasPlayableBuffer(slot, info, 2) ? "ready" : "warm";
           continue;
         }
-
-        // A source can stall after fetching metadata but before decoding a frame.
-        if (
-          slot.video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA &&
-          now - slot.lastBufferGrowAt >= MEDIA_NO_PROGRESS_TIMEOUT_MS
-        ) {
-          this.handleSlotError(slot, slot.loadToken);
-          return;
-        }
-
-        inFlight = slot;
-        break;
+        return;
       }
     }
-
-    if (inFlight) return;
 
     // Wait until the active video has a comfortable cushion before starting the next background slot
     if (!this.isActiveSlotComfortable()) return;
@@ -682,22 +798,43 @@ class VideoBackgroundController {
     for (let offset = 1; offset < n; offset++) {
       const idx = (this.currentIndex + offset) % n;
       const candidate = this.slots[idx];
-      if (candidate && candidate.status === "idle") {
-        void this.startSlotMedia(candidate);
-        return;
+      if (!candidate || candidate.status !== "idle") continue;
+      if (candidate.preloadRetryAfter > now) {
+        hasRetryPending = true;
+        continue;
       }
+      void this.startSlotMedia(candidate);
+      return;
     }
 
-    // Every slot has been preloaded (or errored); stop polling until needed again
-    this.clearPreloadTimer();
+    // Keep polling if a timed-out slot is waiting for its retry cooldown;
+    // otherwise every slot has been preloaded (or errored).
+    if (!hasRetryPending) {
+      this.clearPreloadTimer();
+    }
   }
 
   private bindSlotEvents(slot: VideoSlot): void {
     const v = slot.video;
     const isActive = () => slot.index === this.currentIndex;
 
+    v.addEventListener("loadedmetadata", () => {
+      if (slot.status === "idle") return;
+      slot.lastBufferGrowAt = Date.now();
+      this.updateSlotBufferMetrics(slot);
+      if (isActive()) {
+        this.checkActiveBufferReadiness(this.activationToken);
+      } else {
+        this.tickPreloadQueue();
+      }
+    });
+
     v.addEventListener("loadeddata", () => {
       if (slot.status === "idle") return;
+      if (slot.codec === "av1") {
+        this.av1VerifiedForSession = true;
+      }
+      slot.lastBufferGrowAt = Date.now();
       this.updateSlotBufferMetrics(slot);
       if (isActive()) {
         this.checkActiveBufferReadiness(this.activationToken);
@@ -710,11 +847,7 @@ class VideoBackgroundController {
       if (slot.status === "idle") return;
       this.updateSlotBufferMetrics(slot);
       if (isActive()) {
-        if (this.isHoldingForBuffer) {
-          this.checkActiveBufferReadiness(this.activationToken);
-        } else if (this.canPlayNow() && v.paused) {
-          this.attemptPlayActive(this.activationToken);
-        }
+        this.checkActiveBufferReadiness(this.activationToken);
       } else {
         this.tickPreloadQueue();
       }
@@ -749,7 +882,6 @@ class VideoBackgroundController {
 
     v.addEventListener("suspend", () => {
       if (slot.status === "idle") return;
-      slot.suspended = true;
       if (isActive()) {
         if (this.isHoldingForBuffer) {
           this.checkActiveBufferReadiness(this.activationToken);
@@ -770,18 +902,13 @@ class VideoBackgroundController {
         v.pause();
         return;
       }
-      const candidate = slot.candidates[slot.candidateIdx];
-      if (slot.status === "error" && candidate) {
-        // A timed-out source may still deliver enough data to start playing.
-        slot.status = "loading";
-        slot.codec = candidate.codec;
-        this.container.dataset.codec = candidate.codec;
-        this.updateSlotBufferMetrics(slot);
+      if (v.paused || slot.status === "error") return;
+      if (slot.codec === "av1") {
+        this.av1VerifiedForSession = true;
       }
-      if (this.isHoldingForBuffer) {
-        this.isHoldingForBuffer = false;
-        this.clearBufferPoll();
-      }
+      this.isHoldingForBuffer = false;
+      this.decodeWaitStartedAt = 0;
+      this.clearBufferPoll();
       slot.hasPlayedOnce = true;
       this.clearStallTimer();
       slot.lastKnownTime = v.currentTime;
@@ -814,17 +941,18 @@ class VideoBackgroundController {
         slot.lastKnownTime = nowTime;
         if (
           this.visualState !== "playing" &&
-          v.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA
+          this.hasDecodedFrame(v)
         ) {
           this.clearStallTimer();
           this.setVisualState("playing");
         }
+        this.cachePlayedSlot(slot);
       }
     });
 
     v.addEventListener("error", () => {
       if (slot.status === "idle") return;
-      this.handleSlotError(slot, slot.loadToken);
+      this.handleSlotError(slot, slot.loadToken, "media-error");
     });
   }
 
@@ -879,20 +1007,9 @@ class VideoBackgroundController {
       }
     };
     this.mobileMq.addEventListener?.("change", onEnvChange);
-    this.reducedMotionMq.addEventListener?.("change", () => {
-      if (this.reducedMotionMq.matches && !this.isManuallyPaused) {
-        this.isManuallyPaused = true;
-        this.pauseAllSlots("paused", false);
-      }
-    });
-
-    const conn = getConnection();
-    conn?.addEventListener?.("change", () => {
-      if (conn.saveData && !this.isManuallyPaused) {
-        this.isManuallyPaused = true;
-        this.pauseAllSlots("paused", false);
-      }
-    });
+    const updatePreloadPolicy = () => this.ensurePreloadScheduler();
+    this.reducedMotionMq.addEventListener?.("change", updatePreloadPolicy);
+    getConnection()?.addEventListener?.("change", updatePreloadPolicy);
 
     const onPjax = () => {
       this.syncPageBannerState(false);
@@ -903,23 +1020,24 @@ class VideoBackgroundController {
 
   private enterActiveBufferHold(
     token: number,
-    visual: "poster" | "buffering",
+    maxAhead = Infinity,
   ): void {
     if (token !== this.activationToken) return;
     const slot = this.activeSlot;
     this.clearStallTimer();
     this.isHoldingForBuffer = true;
+    this.decodeWaitStartedAt = 0;
+    this.bufferTargetCap = maxAhead;
     const now = Date.now();
     this.holdStartedAt = now;
     const info = this.getSlotBufferInfo(slot);
     slot.lastBufferedEnd = info.bufferedEnd;
     slot.lastBufferGrowAt = now;
-    slot.suspended = false;
 
     if (!slot.video.paused) {
       slot.video.pause();
     }
-    this.setVisualState(visual);
+    this.setVisualState("buffering");
 
     this.clearBufferPoll();
     this.bufferPollTimer = window.setInterval(() => {
@@ -950,51 +1068,51 @@ class VideoBackgroundController {
     const info = this.updateSlotBufferMetrics(slot);
     const now = Date.now();
     const v = slot.video;
-
-    // Fall back if the browser cannot decode a first frame and buffering has stopped.
-    if (
-      !slot.hasPlayedOnce &&
-      v.readyState < HTMLMediaElement.HAVE_CURRENT_DATA &&
-      now - slot.lastBufferGrowAt >= MEDIA_NO_PROGRESS_TIMEOUT_MS
-    ) {
-      this.handleSlotError(slot, slot.loadToken);
+    const noProgressFor = now - slot.lastBufferGrowAt;
+    if (!v.paused && (info.ahead >= 1.5 || info.full)) {
+      // Time spent waiting for the first bytes is part of the network wait.
+      this.decodeWaitStartedAt ||= now;
+      if (now - this.decodeWaitStartedAt >= MEDIA_DECODE_STALL_TIMEOUT_MS) {
+        this.handleSlotError(slot, slot.loadToken, "decode-stall");
+        return;
+      }
+    } else {
+      this.decodeWaitStartedAt = 0;
+    }
+    if (noProgressFor >= MEDIA_NETWORK_NO_PROGRESS_TIMEOUT_MS) {
+      this.handleSlotError(slot, slot.loadToken, "network-timeout");
       return;
     }
+    if (!v.paused) return;
 
-    // Mobile / Safari guard: if browser ignores preload="auto" until play() is invoked
-    if (
-      !slot.hasPlayedOnce &&
-      !slot.kickedFetchForMobile &&
-      v.readyState < HTMLMediaElement.HAVE_CURRENT_DATA &&
-      (now - this.holdStartedAt > 1800 || slot.suspended)
-    ) {
-      slot.kickedFetchForMobile = true;
-      this.attemptPlayActive(token);
-      return;
-    }
-
-    const required = this.getRequiredBufferAhead(slot, info);
-    const hasFutureData = v.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA;
+    const required = Math.min(
+      this.getRequiredBufferAhead(slot, info),
+      this.bufferTargetCap,
+    );
     const fastStartReady =
       slot.stallCount === 0 &&
       slot.canPlayThrough &&
-      hasFutureData &&
+      v.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA &&
       info.ahead >= 1.5 &&
       (slot.fillRate >= 1.15 || slot.fillRate === 0);
-    const targetReached =
-      (info.nearEnd && v.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) ||
-      (hasFutureData && info.ahead >= required) ||
-      fastStartReady;
 
-    const stalledPrefetch =
-      hasFutureData &&
-      info.ahead >= 1.2 &&
-      (slot.suspended ||
-        (now - slot.lastBufferGrowAt > 3000 && now - this.holdStartedAt > 3000));
+    // A paused element can stop fetching below the target buffer. Request
+    // playback to resume loading, and let it wait natively for the first frame.
+    const netIdle = v.networkState === HTMLMediaElement.NETWORK_IDLE;
+    const preloadStopped =
+      (slot.status === "warm" && netIdle) ||
+      (now - this.holdStartedAt >= MEDIA_PRELOAD_IDLE_GRACE_MS &&
+        (netIdle ||
+          v.networkState === HTMLMediaElement.NETWORK_EMPTY ||
+          noProgressFor >= MEDIA_PRELOAD_NO_PROGRESS_GRACE_MS));
 
-    if (targetReached || stalledPrefetch) {
-      this.isHoldingForBuffer = false;
-      this.clearBufferPoll();
+    if (
+      info.full ||
+      (info.ahead > 0 && info.ahead >= required) ||
+      fastStartReady ||
+      preloadStopped
+    ) {
+      if (slot.status === "warm") slot.status = "loading";
       this.attemptPlayActive(token);
     }
   }
@@ -1028,15 +1146,27 @@ class VideoBackgroundController {
         slot.video.readyState < HTMLMediaElement.HAVE_FUTURE_DATA ||
         Math.abs(slot.video.currentTime - stallTime) < 0.02;
       if (stuck) {
-        slot.stallCount += 1;
-        this.enterActiveBufferHold(token, "buffering");
+        // Only escalate resume threshold after real playback has started;
+        // never penalize cold-start fetches with doubled resume buffers.
+        if (slot.hasPlayedOnce && this.visualState === "playing") {
+          slot.stallCount += 1;
+        }
+        this.enterActiveBufferHold(token);
       }
     }, debounceMs);
   }
 
   private revealActiveVideoOnPaintedFrame(token: number): void {
     const slot = this.activeSlot;
+    let settled = false;
+    let fallbackTimer: number | null = null;
     const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (fallbackTimer !== null) {
+        window.clearTimeout(fallbackTimer);
+        fallbackTimer = null;
+      }
       if (
         token !== this.activationToken ||
         this.isHoldingForBuffer ||
@@ -1049,6 +1179,13 @@ class VideoBackgroundController {
       this.scheduleAv1FrameDropWatchdog(slot, token);
       this.ensurePreloadScheduler();
     };
+
+    fallbackTimer = window.setTimeout(() => {
+      fallbackTimer = null;
+      if (this.hasDecodedFrame(slot.video)) {
+        finish();
+      }
+    }, 350);
 
     const videoWithRvfc = slot.video as HTMLVideoElement & {
       requestVideoFrameCallback?: (cb: () => void) => number;
@@ -1096,7 +1233,7 @@ class VideoBackgroundController {
         this.av1DisabledForSession = true;
         slot.candidateIdx += 1;
         this.setVisualState("poster");
-        this.loadSlotCandidate(slot, slot.loadToken);
+        this.loadSlotCandidate(slot);
       }
     }, 3500);
   }
@@ -1105,11 +1242,8 @@ class VideoBackgroundController {
     const now = Date.now();
     this.holdStartedAt = now;
     for (const slot of this.slots) {
-      if (slot.status === "loading") {
+      if (slot.status === "loading" || slot.index === this.currentIndex) {
         slot.lastBufferGrowAt = now;
-        if (slot.video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) {
-          slot.startedAt = now;
-        }
       }
     }
   }
@@ -1137,6 +1271,29 @@ class VideoBackgroundController {
     const pool = candidates.length
       ? candidates
       : this.slots.map((_, i) => i).filter((i) => i !== this.currentIndex);
+
+    // Prefer already-buffered slots so page navigation transitions play immediately.
+    const playablePool = pool.filter((idx) => {
+      const s = this.slots[idx];
+      if (!s || s.status === "idle" || s.status === "error") return false;
+      const info = this.getSlotBufferInfo(s);
+      const minStart = Math.min(this.getRequiredBufferAhead(s, info), 2.0);
+      return this.hasPlayableBuffer(s, info, minStart);
+    });
+    if (playablePool.length) {
+      return playablePool[Math.floor(Math.random() * playablePool.length)];
+    }
+
+    // Next, prefer a slot that has already started buffering over completely idle ones.
+    const loadingPool = pool.filter((idx) => {
+      const s = this.slots[idx];
+      if (!s || s.status !== "loading") return false;
+      return this.getSlotBufferInfo(s).ahead > 0.5;
+    });
+    if (loadingPool.length) {
+      return loadingPool[Math.floor(Math.random() * loadingPool.length)];
+    }
+
     return pool[Math.floor(Math.random() * pool.length)];
   }
 
@@ -1176,11 +1333,6 @@ class VideoBackgroundController {
         this.setVisualState("poster");
         return;
       }
-      if (this.shouldSaveBandwidthOrMotion()) {
-        this.isManuallyPaused = true;
-        this.setVisualState("paused");
-        return;
-      }
       void this.activateCurrentSlot();
       return;
     }
@@ -1212,11 +1364,6 @@ class VideoBackgroundController {
         this.setVisualState("poster");
         return;
       }
-      if (this.shouldSaveBandwidthOrMotion()) {
-        this.isManuallyPaused = true;
-        this.setVisualState("paused");
-        return;
-      }
       if (this.canPlayNow()) {
         void this.activateCurrentSlot();
       }
@@ -1243,19 +1390,24 @@ class VideoBackgroundController {
         }
         this.checkActiveBufferReadiness(this.activationToken);
       } else if (slot.video.paused) {
-        this.attemptPlayActive(this.activationToken);
+        this.enterActiveBufferHold(this.activationToken, 2);
       }
       this.ensurePreloadScheduler();
     } else {
       this.clearLeavingTransition();
       this.clearActiveTimers();
-      this.clearPreloadTimer();
+      this.decodeWaitStartedAt = 0;
       if (!slot.video.paused) {
         slot.video.pause();
       }
       if (this.isManuallyPaused) {
         this.isHoldingForBuffer = false;
         this.setVisualState("paused");
+      }
+      if (this.canBackgroundPreload()) {
+        this.ensurePreloadScheduler();
+      } else {
+        this.clearPreloadTimer();
       }
     }
   }
@@ -1560,6 +1712,8 @@ class VideoBackgroundController {
   private async startSlotMedia(slot: VideoSlot): Promise<void> {
     const slotToken = ++slot.loadToken;
     slot.status = "resolving";
+    slot.networkRetryCount = 0;
+    slot.preloadRetryAfter = 0;
 
     const candidates = await this.resolveCandidates(slot.item);
     if (slotToken !== slot.loadToken) return;
@@ -1574,21 +1728,56 @@ class VideoBackgroundController {
       return;
     }
 
+    const cached = await this.playedVideoCache?.read(candidates);
+    if (slotToken !== slot.loadToken) return;
+    if (cached && cached.index !== 0) {
+      const [localCandidate] = candidates.splice(cached.index, 1);
+      candidates.unshift(localCandidate);
+    }
     slot.candidates = candidates;
     slot.candidateIdx = 0;
-    this.loadSlotCandidate(slot, slotToken);
+    this.loadSlotCandidate(slot, cached?.data);
   }
 
-  private loadSlotCandidate(slot: VideoSlot, slotToken: number): void {
-    if (slotToken !== slot.loadToken) return;
+  private cachePlayedSlot(slot: VideoSlot): void {
+    if (
+      !this.playedVideoCache ||
+      !slot.hasPlayedOnce ||
+      slot.cachedMediaUrl ||
+      this.shouldLimitPreloading() ||
+      (this.config.preloadDisableOnMobile && this.isMobileDevice())
+    ) {
+      return;
+    }
+    // Let the first playback fetch have priority over the full-file download.
+    if (
+      slot.video.networkState !== HTMLMediaElement.NETWORK_IDLE &&
+      !this.getSlotBufferInfo(slot).full
+    ) {
+      return;
+    }
+    const url = slot.candidates[slot.candidateIdx]?.url;
+    if (url) this.playedVideoCache.remember(url);
+  }
+
+  private releaseCachedMedia(slot: VideoSlot): void {
+    if (slot.cachedMediaUrl) {
+      URL.revokeObjectURL(slot.cachedMediaUrl);
+      slot.cachedMediaUrl = undefined;
+    }
+  }
+
+  private loadSlotCandidate(slot: VideoSlot, cached?: Blob): void {
+    slot.loadToken += 1;
     const isActive = slot.index === this.currentIndex;
     if (isActive ? !this.canPlayNow() : !this.canBackgroundPreload()) {
+      slot.status = "idle";
+      slot.codec = "poster";
       if (slot.video.getAttribute("src")) {
         slot.video.removeAttribute("src");
         slot.video.load();
       }
-      slot.status = "idle";
-      slot.codec = "poster";
+      this.releaseCachedMedia(slot);
       return;
     }
     const candidate = slot.candidates[slot.candidateIdx];
@@ -1609,14 +1798,11 @@ class VideoBackgroundController {
     const now = Date.now();
     slot.status = "loading";
     slot.codec = candidate.codec;
-    slot.startedAt = now;
     slot.lastBufferedEnd = 0;
     slot.lastBufferGrowAt = now;
     slot.fillRate = 0;
     slot.canPlayThrough = false;
-    slot.suspended = false;
     slot.hasPlayedOnce = false;
-    slot.kickedFetchForMobile = false;
     slot.stallCount = 0;
     slot.lastKnownTime = 0;
 
@@ -1624,17 +1810,19 @@ class VideoBackgroundController {
     slot.video.loop = true;
     slot.video.playsInline = true;
     slot.video.preload = "auto";
-    slot.video.src = candidate.url;
+    this.releaseCachedMedia(slot);
+    if (cached) slot.cachedMediaUrl = URL.createObjectURL(cached);
+    slot.video.src = slot.cachedMediaUrl ?? candidate.url;
     slot.video.load();
 
     if (isActive) {
       this.container.dataset.codec = candidate.codec;
-      this.enterActiveBufferHold(this.activationToken, "poster");
+      this.enterActiveBufferHold(this.activationToken);
     }
     this.updatePreloadAttribute();
   }
 
-  private async activateCurrentSlot(): Promise<void> {
+  private async activateCurrentSlot(isSwitch = false): Promise<void> {
     const token = ++this.activationToken;
     this.clearActiveTimers();
     this.isHoldingForBuffer = false;
@@ -1650,88 +1838,131 @@ class VideoBackgroundController {
       return;
     }
 
-    // If session downgraded from AV1 after this slot was preloaded in AV1, reload it in H.264
+    // An automatic AV1 downgrade applies to new loads. Reuse any already
+    // loaded candidate and let its own playback determine whether to fall back.
     const needsCodecSwitch =
-      (slot.codec === "av1" &&
-        this.av1DisabledForSession &&
-        this.forcedCodec !== "av1") ||
-      (this.forcedCodec !== null &&
-        slot.codec !== "poster" &&
-        slot.codec !== this.forcedCodec);
+      this.forcedCodec !== null &&
+      slot.codec !== "poster" &&
+      slot.codec !== this.forcedCodec;
 
     if (
       slot.status === "idle" ||
       slot.status === "error" ||
       needsCodecSwitch
     ) {
-      this.setVisualState("poster");
+      this.setVisualState("buffering");
       await this.startSlotMedia(slot);
       return;
     }
 
     if (slot.status === "resolving") {
-      this.setVisualState("poster");
+      this.setVisualState("buffering");
       return;
     }
 
-    // Slot is ALREADY preloaded ("ready") or already streaming ("loading")!
-    // Reuse its existing in-memory buffer with zero re-download!
-    const info = this.updateSlotBufferMetrics(slot);
-    const required = this.getRequiredBufferAhead(slot, info);
-    const readyForInstantPlay =
-      slot.status === "ready" ||
-      info.nearEnd ||
-      (slot.video.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA &&
-        info.ahead >= Math.min(required, 2.0));
-
-    if (readyForInstantPlay) {
-      this.setVisualState("poster");
-      this.attemptPlayActive(token);
-      this.ensurePreloadScheduler();
-    } else {
-      this.enterActiveBufferHold(token, "poster");
+    if (isSwitch) {
+      const info = this.getSlotBufferInfo(slot);
+      if (
+        !info.full &&
+        info.ahead < SWITCH_RESUME_BUFFER_SEC &&
+        info.fallbackTime !== null
+      ) {
+        // A looping background can resume elsewhere when its old position is
+        // at the edge of a range or its old range was evicted.
+        slot.video.currentTime = info.fallbackTime;
+      }
     }
+    this.enterActiveBufferHold(token, isSwitch ? SWITCH_RESUME_BUFFER_SEC : 2);
   }
 
   private attemptPlayActive(token: number): void {
     if (token !== this.activationToken || !this.canPlayNow()) return;
     const slot = this.activeSlot;
-    const playPromise = slot.video.play();
-    if (playPromise && typeof playPromise.catch === "function") {
-      playPromise.catch((err: DOMException) => {
-        if (token !== this.activationToken) return;
-        if (err && err.name === "NotAllowedError") {
-          this.isHoldingForBuffer = false;
-          this.clearBufferPoll();
-          this.isManuallyPaused = true;
-          this.setVisualState("paused");
-        } else if (err && err.name === "NotSupportedError") {
-          this.handleSlotError(slot, slot.loadToken);
-        }
-      });
-    }
+    const slotToken = slot.loadToken;
+
+    slot.video.play()?.catch((err: DOMException) => {
+      if (
+        token !== this.activationToken ||
+        slotToken !== slot.loadToken ||
+        slot !== this.activeSlot ||
+        !this.canPlayNow() ||
+        err.name === "AbortError"
+      ) {
+        return;
+      }
+      if (err.name === "NotAllowedError") {
+        this.isManuallyPaused = true;
+        this.pauseAllSlots("paused", false);
+      } else {
+        this.handleSlotError(slot, slotToken, "media-error");
+      }
+    });
   }
 
-  private handleSlotError(slot: VideoSlot, slotToken: number): void {
+  private handleSlotError(
+    slot: VideoSlot,
+    slotToken: number,
+    reason: SlotErrorReason = "media-error",
+  ): void {
     if (slotToken !== slot.loadToken) return;
-    if (slot.codec === "av1") {
-      this.av1DisabledForSession = true;
+    if (slot.cachedMediaUrl) {
+      const url = slot.candidates[slot.candidateIdx]?.url;
+      if (url) this.playedVideoCache?.discard(url);
+      this.loadSlotCandidate(slot);
+      return;
     }
     const isActive = slot.index === this.currentIndex;
+    const mediaErrCode = slot.video.error?.code;
+    const networkErrConst =
+      typeof MediaError !== "undefined" ? MediaError.MEDIA_ERR_NETWORK : 2;
+    const isNetworkMediaError = mediaErrCode === networkErrConst;
+    const isCodecFailure =
+      reason === "decode-stall" ||
+      (reason === "media-error" && !isNetworkMediaError);
+
+    if (slot.codec === "av1" && isCodecFailure && !this.av1VerifiedForSession) {
+      this.av1DisabledForSession = true;
+    }
+
+    // A real network error can stop the element's media request entirely.
+    if (!isActive && !isCodecFailure) {
+      slot.preloadRetryAfter = Date.now() + BG_TIMEOUT_RETRY_COOLDOWN_MS;
+      this.parkSlotDownload(slot);
+      this.tickPreloadQueue();
+      return;
+    }
+
+    // Active slot network timeout/drop: retry current candidate once before falling back.
+    if (
+      isActive &&
+      !isCodecFailure &&
+      slot.networkRetryCount < 1 &&
+      slot.candidates[slot.candidateIdx]
+    ) {
+      slot.networkRetryCount += 1;
+      this.setVisualState("poster");
+      this.loadSlotCandidate(slot);
+      return;
+    }
+
     if (slot.candidateIdx + 1 < slot.candidates.length) {
       slot.candidateIdx += 1;
+      slot.networkRetryCount = 0;
       if (isActive) {
         this.setVisualState("poster");
       }
-      this.loadSlotCandidate(slot, slotToken);
+      this.loadSlotCandidate(slot);
     } else {
       slot.status = "error";
       slot.codec = "poster";
       if (isActive) {
         this.isHoldingForBuffer = false;
+        this.decodeWaitStartedAt = 0;
         this.clearActiveTimers();
+        slot.video.pause();
         this.container.dataset.codec = "poster";
         this.setVisualState("poster");
+        this.ensurePreloadScheduler();
       } else {
         this.tickPreloadQueue();
       }
@@ -1744,6 +1975,7 @@ class VideoBackgroundController {
     this.clearActiveTimers();
     this.clearPreloadTimer();
     this.isHoldingForBuffer = false;
+    this.decodeWaitStartedAt = 0;
 
     for (const slot of this.slots) {
       if (!slot.video.paused) {
@@ -1751,12 +1983,13 @@ class VideoBackgroundController {
       }
       if (releaseMedia) {
         slot.loadToken += 1;
+        slot.status = "idle";
+        slot.codec = "poster";
         if (slot.video.getAttribute("src")) {
           slot.video.removeAttribute("src");
           slot.video.load();
         }
-        slot.status = "idle";
-        slot.codec = "poster";
+        this.releaseCachedMedia(slot);
       }
     }
 
@@ -1859,7 +2092,7 @@ class VideoBackgroundController {
 
     const canPlay = this.canPlayNow();
     if (canPlay) {
-      void this.activateCurrentSlot();
+      void this.activateCurrentSlot(true);
     } else {
       this.syncActiveVideoElementClasses();
       this.setVisualState(this.isManuallyPaused ? "paused" : "poster");
@@ -1867,11 +2100,11 @@ class VideoBackgroundController {
 
     if (leavingEl) {
       const nextSlot = this.activeSlot;
+      const nextInfo = nextSlot ? this.getSlotBufferInfo(nextSlot) : null;
       const expectFastVideo = Boolean(
         canPlay &&
-          nextSlot &&
-          (nextSlot.status === "ready" ||
-            nextSlot.video.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA),
+          nextInfo &&
+          (nextInfo.full || nextInfo.ahead >= SWITCH_RESUME_BUFFER_SEC),
       );
       void this.runCrossfadeDissolve(
         leavingEl,
@@ -1887,6 +2120,9 @@ class VideoBackgroundController {
     this.av1SupportCache.clear();
     if (codec === "av1") {
       this.av1DisabledForSession = false;
+    } else if (codec === null) {
+      this.av1DisabledForSession = false;
+      this.av1VerifiedForSession = false;
     }
     this.pauseAllSlots("poster", true);
     if (this.canPlayNow()) {
@@ -1951,6 +2187,9 @@ function bootVideoBackground(): void {
   if (!header || !container || !posterImg || !video) {
     return;
   }
+  if (document.readyState === "loading" && container.dataset.bgDomReady !== "1") {
+    return;
+  }
   if (window.__videoBgController) {
     return;
   }
@@ -1964,10 +2203,11 @@ function bootVideoBackground(): void {
   );
 }
 
+window.__bootVideoBackground = bootVideoBackground;
+bootVideoBackground();
+
 if (document.readyState === "loading") {
   document.addEventListener("DOMContentLoaded", bootVideoBackground, {
     once: true,
   });
-} else {
-  bootVideoBackground();
 }

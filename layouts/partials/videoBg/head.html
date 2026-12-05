@@ -85,6 +85,11 @@
     {{- $transitionMs = int $cfg.transition_ms -}}
   {{- end -}}
 
+  {{- $cacheWorkerURL := "" -}}
+  {{- if $cfg.cache_played -}}
+    {{- $cacheWorkerURL = "video-bg-cache/worker.js" | relURL -}}
+  {{- end -}}
+
   {{- $jsConfig := dict
     "enable" true
     "random" $random
@@ -97,6 +102,7 @@
     "resumeBufferSec" (float ($cfg.resume_buffer_sec | default 6.0))
     "preloadAll" $preloadAll
     "preloadDisableOnMobile" ($cfg.preload_disable_on_mobile | default false)
+    "cacheWorkerUrl" $cacheWorkerURL
     "transitionMs" $transitionMs
     "items" $items
   -}}
@@ -126,11 +132,11 @@
   {{- with resources.Get "js/video-bg.ts" -}}
     {{- if eq hugo.Environment "development" -}}
       {{- with . | js.Build (dict "targetPath" "js/video-bg.js") -}}
-        <script src="{{ .RelPermalink }}" defer></script>
+        <script src="{{ .RelPermalink }}" async></script>
       {{- end -}}
     {{- else -}}
       {{- with . | js.Build (dict "minify" true "targetPath" "js/video-bg.js") | fingerprint -}}
-        <script src="{{ .RelPermalink }}" integrity="{{ .Data.Integrity }}" crossorigin="anonymous" defer></script>
+        <script src="{{ .RelPermalink }}" integrity="{{ .Data.Integrity }}" crossorigin="anonymous" async></script>
       {{- end -}}
     {{- end -}}
   {{- end -}}

@@ -102,6 +102,8 @@ video_bg:
   preload_all: true
   # 移动端是否关闭其余背景视频的后台预缓冲（设为 true 可节省移动流量与内存）
   preload_disable_on_mobile: false
+  # 在视频实际播放后将完整文件缓存到当前浏览器，跨域视频需 CDN 允许 CORS
+  cache_played: true
   # 切换背景时的渐进淡入淡出过渡时长（毫秒，默认 750）
   transition_ms: 750
   # 视频列表：src 支持远程链接（如 https://blog-asset.nekomi.com.cn/video/H264/bg1.mp4）或本地路径（如 /video/H264/bg1.mp4）

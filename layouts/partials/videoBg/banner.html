@@ -141,4 +141,13 @@
       {{- end -}}
     </div>
   {{- end -}}
+  <script>
+    (function () {
+      var box = document.getElementById("header-video-bg");
+      if (box) box.dataset.bgDomReady = "1";
+      if (typeof window.__bootVideoBackground === "function") {
+        window.__bootVideoBackground();
+      }
+    })();
+  </script>
 {{- end -}}
