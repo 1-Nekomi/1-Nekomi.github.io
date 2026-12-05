@@ -1,0 +1,59 @@
+// Keyboard keycap styles for <kbd> elements
+// Overrides hugo-theme-reimu's default highlight.scss rule that styles kbd identically to inline code.
+
+#main kbd {
+  display: inline-block;
+  box-sizing: border-box;
+  min-width: 1.65em;
+  padding: 0.12em 0.45em;
+  margin: 0 0.18em;
+  font-size: 0.85em;
+  font-weight: 600;
+  line-height: 1.35;
+  text-align: center;
+  vertical-align: 0.06em;
+  white-space: nowrap;
+  border-radius: 5px;
+  color: #2f3a33;
+  background: linear-gradient(180deg, #ffffff 0%, #f1f5f2 100%);
+  border: 1px solid #c4d1c8;
+  border-bottom-width: 2px;
+  border-bottom-color: #a6b8ac;
+  box-shadow:
+    0 1px 2px rgba(47, 107, 60, 0.08),
+    inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  transition:
+    background 0.3s,
+    border-color 0.3s,
+    color 0.3s,
+    box-shadow 0.3s;
+
+  // Avoid double keycap frames when <kbd> tags are nested (e.g. <kbd><kbd>Ctrl</kbd>+<kbd>C</kbd></kbd>)
+  &:has(> kbd) {
+    padding: 0;
+    margin: 0;
+    min-width: 0;
+    border: none;
+    background: none;
+    box-shadow: none;
+    font-size: inherit;
+    font-weight: inherit;
+    vertical-align: baseline;
+  }
+}
+
+[data-theme="dark"] #main kbd {
+  color: #dce3e8;
+  background: linear-gradient(180deg, #3c424b 0%, #30353d 100%);
+  border-color: #525b68;
+  border-bottom-color: #191c21;
+  box-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.45),
+    inset 0 1px 0 rgba(255, 255, 255, 0.12);
+
+  &:has(> kbd) {
+    background: none;
+    border: none;
+    box-shadow: none;
+  }
+}
