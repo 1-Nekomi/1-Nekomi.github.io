@@ -1,4 +1,5 @@
-baseURL = 'https://1-Nekomi.github.io'
+# baseURL = 'https://1-Nekomi.github.io'
+baseURL = 'https://nekomi.com.cn/'
 canonifyURLs = true
 locale = 'zh-CN'
 title = 'Random Play'

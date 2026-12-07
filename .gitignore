@@ -5,3 +5,4 @@ public/
 upload.bat
 upload.sh
 .hugo_build.lock
+.github/workflows/deploy.yml
