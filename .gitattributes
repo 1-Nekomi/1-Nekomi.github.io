@@ -1,1 +1,2 @@
 scripts/vercel-build.sh text eol=lf
+scripts/encode-plus-urls.mjs text eol=lf

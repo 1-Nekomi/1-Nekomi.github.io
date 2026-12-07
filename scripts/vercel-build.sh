@@ -69,3 +69,6 @@ esac
 
 echo "[vercel-build] Building site with baseURL=${BASE_URL}"
 "$HUGO_BIN" --gc --minify --baseURL "$BASE_URL"
+
+echo "[vercel-build] Encoding literal '+' as '%2B' in internal URLs..."
+node scripts/encode-plus-urls.mjs public "$BASE_URL"
