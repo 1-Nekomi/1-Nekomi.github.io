@@ -144,7 +144,7 @@
   {{ if and (not (strings.HasPrefix . "/")) (not (urls.Parse .).IsAbs) }}
     {{ $posterURL = printf "../%s" . }}
   {{ end }}
-  &:not(.is-hidden) .video-bg-poster:not([src]) + .video-bg-poster-fallback {
+  &:not(.is-hidden) .video-bg-poster.is-active-poster:not([src]) + .video-bg-poster-fallback {
     display: block;
     // Local poster paths are relative to the published css/ directory.
     background-image: url({{ printf "%q" $posterURL }});
@@ -153,8 +153,14 @@
 
   .video-bg-poster {
     z-index: 2;
-    opacity: 1;
+    opacity: 0;
+    visibility: hidden;
     transition: filter 0.5s ease;
+
+    &.is-active-poster {
+      opacity: 1;
+      visibility: visible;
+    }
 
     &:not([src]) {
       display: none;
@@ -220,7 +226,8 @@
     transition: filter 0.5s ease;
   }
 
-  &.is-playing .video-bg-player.is-active-player {
+  &.is-playing .video-bg-player.is-active-player,
+  &.is-video-visible .video-bg-player.is-active-player {
     opacity: 1;
   }
 

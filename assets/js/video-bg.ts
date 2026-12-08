@@ -37,6 +37,7 @@ interface VideoBgConfig {
 type CodecKind = "av1" | "h264";
 type VisualState = "poster" | "buffering" | "playing" | "paused";
 type SlotStatus = "idle" | "resolving" | "loading" | "warm" | "ready" | "error";
+type PosterStatus = "idle" | "loading" | "loaded" | "error";
 type SlotErrorReason = "media-error" | "decode-stall" | "network-timeout";
 
 const MEDIA_NETWORK_NO_PROGRESS_TIMEOUT_MS = 25_000;
@@ -46,6 +47,7 @@ const MEDIA_PRELOAD_NO_PROGRESS_GRACE_MS = 3_000;
 const BG_TIMEOUT_RETRY_COOLDOWN_MS = 30_000;
 const SWITCH_RESUME_BUFFER_SEC = 1;
 const BUFFER_EDGE_TOLERANCE_SEC = 0.05;
+const MAX_POSTER_RETRIES = 3;
 const PLAYED_VIDEO_CACHE_NAME = "reimu-played-backgrounds-v1";
 const PLAYED_VIDEO_EXPIRY_HEADER = "X-Reimu-Video-Cache-Expires";
 
@@ -66,6 +68,10 @@ interface BufferInfo {
 interface VideoSlot {
   index: number;
   item: VideoBgItem;
+  posterImg: HTMLImageElement;
+  posterStatus: PosterStatus;
+  posterRetryCount: number;
+  posterRetryTimer: number | null;
   video: HTMLVideoElement;
   candidates: SourceCandidate[];
   candidateIdx: number;
@@ -160,6 +166,27 @@ function getConnection(): NetworkInformationLike | undefined {
   return nav.connection || nav.mozConnection || nav.webkitConnection;
 }
 
+function createPoolPosterElement(item: VideoBgItem): HTMLImageElement {
+  const img = document.createElement("img");
+  img.className = "video-bg-poster";
+  img.dataset.videoId = item.id;
+  img.alt = "";
+  img.decoding = "async";
+  return img;
+}
+
+function buildPosterUrl(url: string, retryCount: number): string {
+  if (retryCount <= 0) return url;
+  try {
+    const parsed = new URL(url, window.location.href);
+    parsed.searchParams.set("retry", String(retryCount));
+    return parsed.toString();
+  } catch {
+    const sep = url.includes("?") ? "&" : "?";
+    return `${url}${sep}retry=${retryCount}`;
+  }
+}
+
 function createPoolVideoElement(item: VideoBgItem): HTMLVideoElement {
   const v = document.createElement("video");
   v.className = "video-bg-player";
@@ -230,7 +257,6 @@ class VideoBackgroundController {
   private config: VideoBgConfig;
   private header: HTMLElement;
   private container: HTMLElement;
-  private posterImg: HTMLImageElement;
   private posterLeavingImg: HTMLImageElement | null;
   private controlsEl: HTMLElement | null;
   private toggleBtn: HTMLButtonElement | null;
@@ -255,10 +281,10 @@ class VideoBackgroundController {
   private isTabHidden = document.hidden;
   private isOutOfView = false;
   private isHoldingForBuffer = false;
+  private preserveVideoDuringHold = false;
   private holdStartedAt = 0;
   private decodeWaitStartedAt = 0;
   private bufferTargetCap = Infinity;
-  private postersPreloaded = false;
   private lastRouteKey = "";
 
   private av1DisabledForSession = false;
@@ -293,7 +319,6 @@ class VideoBackgroundController {
     }
     this.header = header;
     this.container = container;
-    this.posterImg = posterImg;
     this.posterLeavingImg = document.getElementById(
       "video-bg-poster-leaving",
     ) as HTMLImageElement | null;
@@ -320,13 +345,17 @@ class VideoBackgroundController {
     );
 
     this.currentIndex = this.resolveInitialIndex();
-    this.initSlotPool(initialVideo);
+    this.initSlotPool(initialVideo, posterImg);
     this.bindGlobalEvents();
     this.syncPageBannerState(true);
   }
 
   private get activeSlot(): VideoSlot {
     return this.slots[this.currentIndex] || this.slots[0];
+  }
+
+  private get posterImg(): HTMLImageElement {
+    return this.activeSlot.posterImg;
   }
 
   private resolveInitialIndex(): number {
@@ -379,9 +408,27 @@ class VideoBackgroundController {
     return 0;
   }
 
-  private initSlotPool(initialVideo: HTMLVideoElement): void {
+  private initSlotPool(
+    initialVideo: HTMLVideoElement,
+    initialPosterImg: HTMLImageElement,
+  ): void {
     const scrim = this.container.querySelector(".video-bg-scrim");
+    const posterAnchor = this.posterLeavingImg || scrim;
     this.slots = this.config.items.map((item, index) => {
+      let posterImg: HTMLImageElement;
+      if (index === this.currentIndex) {
+        posterImg = initialPosterImg;
+        posterImg.dataset.videoId = item.id;
+        posterImg.classList.add("is-active-poster");
+      } else {
+        posterImg = createPoolPosterElement(item);
+        if (posterAnchor) {
+          this.container.insertBefore(posterImg, posterAnchor);
+        } else {
+          this.container.appendChild(posterImg);
+        }
+      }
+
       let video: HTMLVideoElement;
       if (index === this.currentIndex) {
         video = initialVideo;
@@ -398,12 +445,27 @@ class VideoBackgroundController {
 
       const pos = item.position || "50% 45%";
       const mobilePos = item.mobilePosition || pos;
+      posterImg.style.setProperty("--slot-pos", pos);
+      posterImg.style.setProperty("--slot-pos-mobile", mobilePos);
       video.style.setProperty("--slot-pos", pos);
       video.style.setProperty("--slot-pos-mobile", mobilePos);
+
+      let posterStatus: PosterStatus = "idle";
+      if (item.poster && index === this.currentIndex && posterImg.getAttribute("src")) {
+        if (posterImg.complete) {
+          posterStatus = posterImg.naturalWidth > 0 ? "loaded" : "error";
+        } else {
+          posterStatus = "loading";
+        }
+      }
 
       const slot: VideoSlot = {
         index,
         item,
+        posterImg,
+        posterStatus,
+        posterRetryCount: 0,
+        posterRetryTimer: null,
         video,
         candidates: [],
         candidateIdx: 0,
@@ -421,6 +483,7 @@ class VideoBackgroundController {
         networkRetryCount: 0,
       };
 
+      this.bindPosterEvents(slot);
       this.bindSlotEvents(slot);
       return slot;
     });
@@ -478,7 +541,131 @@ class VideoBackgroundController {
   }
 
   private hasDecodedFrame(video: HTMLVideoElement): boolean {
-    return video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA;
+    return (
+      video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA &&
+      video.videoWidth > 0 &&
+      video.videoHeight > 0
+    );
+  }
+
+  private isSlotPosterLoaded(slot: VideoSlot | undefined): boolean {
+    if (!slot || !slot.item.poster) return false;
+    return (
+      slot.posterStatus === "loaded" ||
+      (slot.posterImg.complete && slot.posterImg.naturalWidth > 0)
+    );
+  }
+
+  private clearPosterRetryTimer(slot: VideoSlot): void {
+    if (slot.posterRetryTimer !== null) {
+      window.clearTimeout(slot.posterRetryTimer);
+      slot.posterRetryTimer = null;
+    }
+  }
+
+  private ensureSlotPosterLoaded(slot: VideoSlot, highPriority: boolean): void {
+    if (!slot.item.poster) return;
+    if (this.isSlotPosterLoaded(slot)) {
+      slot.posterStatus = "loaded";
+      return;
+    }
+
+    const imgWithPriority = slot.posterImg as HTMLImageElement & {
+      fetchPriority?: string;
+    };
+    if (slot.posterStatus === "loading") {
+      if (highPriority) {
+        imgWithPriority.fetchPriority = "high";
+      }
+      return;
+    }
+
+    if (slot.posterStatus === "error") {
+      if (highPriority) {
+        slot.posterRetryCount += 1;
+      } else if (slot.posterRetryCount >= MAX_POSTER_RETRIES) {
+        return;
+      }
+    }
+
+    this.clearPosterRetryTimer(slot);
+    slot.posterStatus = "loading";
+    imgWithPriority.fetchPriority = highPriority ? "high" : "low";
+    slot.posterImg.src = buildPosterUrl(slot.item.poster, slot.posterRetryCount);
+  }
+
+  private bindPosterEvents(slot: VideoSlot): void {
+    const img = slot.posterImg;
+    img.addEventListener("load", () => {
+      if (img.naturalWidth <= 0) return;
+      this.clearPosterRetryTimer(slot);
+      slot.posterStatus = "loaded";
+      slot.posterRetryCount = 0;
+      if (slot.index === this.currentIndex) {
+        if (!this.isHiddenByCustomBanner && window.generateSchemeHandler) {
+          window.bannerElement = img;
+          window.generateSchemeHandler();
+        }
+        this.syncVideoVisibilityClass();
+      }
+      this.scheduleNextPosterPreload();
+    });
+
+    img.addEventListener("error", () => {
+      if (!img.getAttribute("src")) return;
+      slot.posterStatus = "error";
+      if (slot.posterRetryCount < MAX_POSTER_RETRIES) {
+        this.clearPosterRetryTimer(slot);
+        const delayMs =
+          slot.index === this.currentIndex
+            ? 1000 * (slot.posterRetryCount + 1)
+            : 2500 * (slot.posterRetryCount + 1);
+        slot.posterRetryTimer = window.setTimeout(() => {
+          slot.posterRetryTimer = null;
+          if (slot.posterStatus !== "error") return;
+          slot.posterRetryCount += 1;
+          this.ensureSlotPosterLoaded(slot, slot.index === this.currentIndex);
+        }, delayMs);
+      }
+      this.scheduleNextPosterPreload();
+    });
+  }
+
+  private shouldShowActiveVideo(state: VisualState): boolean {
+    const slot = this.activeSlot;
+    if (!slot || slot.status === "idle" || slot.status === "error") {
+      return false;
+    }
+    if (state === "playing") {
+      return true;
+    }
+    if (!this.hasDecodedFrame(slot.video)) {
+      return false;
+    }
+    if (state === "paused") {
+      // Freeze on the currently decoded video frame when paused after playback,
+      // or keep a preloaded frame visible if the current poster is still loading/failed.
+      return slot.hasPlayedOnce || !this.isSlotPosterLoaded(slot);
+    }
+    if (state === "buffering") {
+      if (this.preserveVideoDuringHold) {
+        return true;
+      }
+      return !this.isSlotPosterLoaded(slot);
+    }
+    return false;
+  }
+
+  private isVideoLayerVisible(): boolean {
+    return (
+      this.container.classList.contains("is-playing") ||
+      this.container.classList.contains("is-video-visible")
+    );
+  }
+
+  private syncVideoVisibilityClass(): void {
+    const showVideo = this.shouldShowActiveVideo(this.visualState);
+    this.container.classList.toggle("is-video-visible", showVideo);
   }
 
   private hasPlayableBuffer(
@@ -624,14 +811,35 @@ class VideoBackgroundController {
     this.container.dataset.preloaded = `${readyCount}/${this.slots.length}`;
   }
 
-  private preloadAllPosters(): void {
-    if (this.postersPreloaded || this.shouldLimitPreloading()) return;
-    this.postersPreloaded = true;
+  private scheduleNextPosterPreload(): void {
+    if (
+      this.shouldLimitPreloading() ||
+      this.isHiddenByCustomBanner ||
+      this.isTabHidden
+    ) {
+      return;
+    }
+    const active = this.activeSlot;
+    if (active && active.item.poster && active.posterStatus === "loading") {
+      return;
+    }
     for (const slot of this.slots) {
-      if (slot.index === this.currentIndex || !slot.item.poster) continue;
-      const img = new Image();
-      img.decoding = "async";
-      img.src = slot.item.poster;
+      if (slot.index !== this.currentIndex && slot.posterStatus === "loading") {
+        return;
+      }
+    }
+    const n = this.slots.length;
+    for (let offset = 1; offset < n; offset++) {
+      const idx = (this.currentIndex + offset) % n;
+      const candidate = this.slots[idx];
+      if (
+        candidate &&
+        candidate.item.poster &&
+        candidate.posterStatus === "idle"
+      ) {
+        this.ensureSlotPosterLoaded(candidate, false);
+        return;
+      }
     }
   }
 
@@ -639,7 +847,9 @@ class VideoBackgroundController {
     this.visualState = state;
     this.container.dataset.state = state;
     if (state === "playing") {
+      this.preserveVideoDuringHold = false;
       this.container.classList.add("is-playing");
+      this.container.classList.add("is-video-visible");
       if (this.onNextVideoReveal) {
         const cb = this.onNextVideoReveal;
         this.onNextVideoReveal = null;
@@ -647,6 +857,7 @@ class VideoBackgroundController {
       }
     } else {
       this.container.classList.remove("is-playing");
+      this.syncVideoVisibilityClass();
     }
     this.updateControlsUI();
   }
@@ -724,7 +935,7 @@ class VideoBackgroundController {
       this.clearPreloadTimer();
       return;
     }
-    this.preloadAllPosters();
+    this.scheduleNextPosterPreload();
     if (this.preloadTimer === null) {
       this.preloadTimer = window.setInterval(() => {
         this.tickPreloadQueue();
@@ -1021,11 +1232,14 @@ class VideoBackgroundController {
   private enterActiveBufferHold(
     token: number,
     maxAhead = Infinity,
+    preserveVideo = false,
   ): void {
     if (token !== this.activationToken) return;
     const slot = this.activeSlot;
     this.clearStallTimer();
     this.isHoldingForBuffer = true;
+    this.preserveVideoDuringHold =
+      preserveVideo && slot.hasPlayedOnce && this.hasDecodedFrame(slot.video);
     this.decodeWaitStartedAt = 0;
     this.bufferTargetCap = maxAhead;
     const now = Date.now();
@@ -1390,7 +1604,7 @@ class VideoBackgroundController {
         }
         this.checkActiveBufferReadiness(this.activationToken);
       } else if (slot.video.paused) {
-        this.enterActiveBufferHold(this.activationToken, 2);
+        this.enterActiveBufferHold(this.activationToken, 2, true);
       }
       this.ensurePreloadScheduler();
     } else {
@@ -1402,6 +1616,7 @@ class VideoBackgroundController {
       }
       if (this.isManuallyPaused) {
         this.isHoldingForBuffer = false;
+        this.preserveVideoDuringHold = false;
         this.setVisualState("paused");
       }
       if (this.canBackgroundPreload()) {
@@ -1487,12 +1702,15 @@ class VideoBackgroundController {
     return null;
   }
 
-  private waitForPosterReady(expectedSrc: string, maxWaitMs = 150): Promise<void> {
-    if (!expectedSrc) return Promise.resolve();
-    const img = this.posterImg;
-    if (img.complete && img.naturalWidth > 0) {
+  private waitForPosterReady(
+    slot: VideoSlot | undefined,
+    maxWaitMs = 250,
+  ): Promise<void> {
+    if (!slot || !slot.item.poster) return Promise.resolve();
+    if (this.isSlotPosterLoaded(slot)) {
       return Promise.resolve();
     }
+    const img = slot.posterImg;
     return new Promise((resolve) => {
       let settled = false;
       const done = () => {
@@ -1506,7 +1724,11 @@ class VideoBackgroundController {
       const timer = window.setTimeout(done, maxWaitMs);
       img.addEventListener("load", done, { once: true });
       img.addEventListener("error", done, { once: true });
-      if (typeof img.decode === "function") {
+      if (
+        img.complete &&
+        img.naturalWidth > 0 &&
+        typeof img.decode === "function"
+      ) {
         img.decode().then(done, done);
       }
     });
@@ -1535,17 +1757,19 @@ class VideoBackgroundController {
   private async runCrossfadeDissolve(
     leavingEl: HTMLElement,
     token: number,
-    newPosterSrc: string,
+    nextSlot: VideoSlot | undefined,
     expectFastVideo: boolean,
   ): Promise<void> {
-    const posterPromise = this.waitForPosterReady(newPosterSrc, 150);
+    const posterPromise = this.waitForPosterReady(nextSlot, 250);
     if (expectFastVideo) {
-      await this.waitForActiveVideoPaint(180);
+      if (!this.isVideoLayerVisible()) {
+        await this.waitForActiveVideoPaint(180);
+      }
       if (token !== this.transitionToken) return;
-      if (this.visualState !== "playing") {
+      if (!this.isVideoLayerVisible()) {
         await posterPromise;
       }
-    } else {
+    } else if (!this.isVideoLayerVisible()) {
       await posterPromise;
     }
 
@@ -1582,6 +1806,18 @@ class VideoBackgroundController {
     });
   }
 
+  private syncActivePosterElementClasses(): void {
+    for (const slot of this.slots) {
+      const active = slot.index === this.currentIndex;
+      slot.posterImg.classList.toggle("is-active-poster", active);
+      if (active) {
+        slot.posterImg.id = "video-bg-poster";
+      } else if (slot.posterImg.id === "video-bg-poster") {
+        slot.posterImg.removeAttribute("id");
+      }
+    }
+  }
+
   private applyPosterForIndex(index: number): void {
     const slot = this.slots[index];
     if (!slot) return;
@@ -1591,8 +1827,9 @@ class VideoBackgroundController {
 
     this.container.style.setProperty("--video-bg-pos", pos);
     this.container.style.setProperty("--video-bg-pos-mobile", mobilePos);
-    this.posterImg.style.setProperty("--slot-pos", pos);
-    this.posterImg.style.setProperty("--slot-pos-mobile", mobilePos);
+    slot.posterImg.style.setProperty("--slot-pos", pos);
+    slot.posterImg.style.setProperty("--slot-pos-mobile", mobilePos);
+    this.syncActivePosterElementClasses();
 
     try {
       sessionStorage.setItem("reimu_video_bg_last_id", String(item.id || index));
@@ -1600,10 +1837,14 @@ class VideoBackgroundController {
       // Ignore storage errors
     }
 
-    if (item.poster && this.posterImg.getAttribute("src") !== item.poster) {
-      this.posterImg.src = item.poster;
-      if (!this.isHiddenByCustomBanner && window.generateSchemeHandler) {
-        window.bannerElement = this.posterImg;
+    if (item.poster) {
+      this.ensureSlotPosterLoaded(slot, true);
+      if (
+        this.isSlotPosterLoaded(slot) &&
+        !this.isHiddenByCustomBanner &&
+        window.generateSchemeHandler
+      ) {
+        window.bannerElement = slot.posterImg;
         window.generateSchemeHandler();
       }
     }
@@ -1826,6 +2067,7 @@ class VideoBackgroundController {
     const token = ++this.activationToken;
     this.clearActiveTimers();
     this.isHoldingForBuffer = false;
+    this.preserveVideoDuringHold = false;
     this.syncActiveVideoElementClasses();
 
     const slot = this.activeSlot;
@@ -1872,7 +2114,11 @@ class VideoBackgroundController {
         slot.video.currentTime = info.fallbackTime;
       }
     }
-    this.enterActiveBufferHold(token, isSwitch ? SWITCH_RESUME_BUFFER_SEC : 2);
+    this.enterActiveBufferHold(
+      token,
+      isSwitch ? SWITCH_RESUME_BUFFER_SEC : 2,
+      !isSwitch,
+    );
   }
 
   private attemptPlayActive(token: number): void {
@@ -1975,6 +2221,7 @@ class VideoBackgroundController {
     this.clearActiveTimers();
     this.clearPreloadTimer();
     this.isHoldingForBuffer = false;
+    this.preserveVideoDuringHold = false;
     this.decodeWaitStartedAt = 0;
 
     for (const slot of this.slots) {
@@ -1985,6 +2232,7 @@ class VideoBackgroundController {
         slot.loadToken += 1;
         slot.status = "idle";
         slot.codec = "poster";
+        slot.hasPlayedOnce = false;
         if (slot.video.getAttribute("src")) {
           slot.video.removeAttribute("src");
           slot.video.load();
@@ -2048,17 +2296,18 @@ class VideoBackgroundController {
     }
 
     const outgoingSlot = this.activeSlot;
-    const outgoingWasPlaying = Boolean(
+    const outgoingWasVideoVisible = Boolean(
       outgoingSlot &&
-        this.visualState === "playing" &&
-        !outgoingSlot.video.paused &&
-        outgoingSlot.video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA,
+        this.isVideoLayerVisible() &&
+        this.hasDecodedFrame(outgoingSlot.video),
     );
     const outgoingPosterSrc =
-      this.posterImg.currentSrc ||
-      this.posterImg.getAttribute("src") ||
-      outgoingSlot?.item.poster ||
-      "";
+      outgoingSlot && this.isSlotPosterLoaded(outgoingSlot)
+        ? outgoingSlot.posterImg.currentSrc ||
+          outgoingSlot.posterImg.getAttribute("src") ||
+          outgoingSlot.item.poster ||
+          ""
+        : "";
     const outgoingPos = outgoingSlot?.item.position || "50% 45%";
     const outgoingMobilePos = outgoingSlot?.item.mobilePosition || outgoingPos;
 
@@ -2077,7 +2326,7 @@ class VideoBackgroundController {
     if (shouldCrossfade) {
       leavingEl = this.mountLeavingLayer(
         outgoingSlot,
-        outgoingWasPlaying,
+        outgoingWasVideoVisible,
         outgoingPosterSrc,
         outgoingPos,
         outgoingMobilePos,
@@ -2109,7 +2358,7 @@ class VideoBackgroundController {
       void this.runCrossfadeDissolve(
         leavingEl,
         token,
-        nextSlot?.item.poster || "",
+        nextSlot,
         expectFastVideo,
       );
     }
@@ -2143,6 +2392,8 @@ class VideoBackgroundController {
         active?.video.currentSrc || active?.video.getAttribute("src") || "",
       posterSrc:
         this.posterImg.currentSrc || this.posterImg.getAttribute("src") || "",
+      posterStatus: active?.posterStatus || "idle",
+      videoVisible: this.isVideoLayerVisible(),
       paused: active ? active.video.paused : true,
       manuallyPaused: this.isManuallyPaused,
       hiddenByCustomBanner: this.isHiddenByCustomBanner,
@@ -2160,6 +2411,7 @@ class VideoBackgroundController {
         return {
           id: s.item.id,
           status: s.status,
+          posterStatus: s.posterStatus,
           codec: s.codec,
           readyState: s.video.readyState,
           bufferedAhead: Number(b.ahead.toFixed(2)),
