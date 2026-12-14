@@ -1,0 +1,68 @@
+name: Deploy Hugo site to Aliyun ECS
+
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+concurrency:
+  group: "deploy-ecs"
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    env:
+      HUGO_VERSION: 0.163.1
+      BASE_URL: https://nekomi.com.cn/
+      REMOTE_DIR: /var/www/nekomi-blog/
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Install Hugo Extended
+        run: |
+          wget -qO "${{ runner.temp }}/hugo.tar.gz" \
+            "https://github.com/gohugoio/hugo/releases/download/v${HUGO_VERSION}/hugo_extended_${HUGO_VERSION}_linux-amd64.tar.gz"
+          tar -xzf "${{ runner.temp }}/hugo.tar.gz" -C /usr/local/bin hugo
+          hugo version
+
+      - name: Build site with Hugo
+        run: |
+          hugo --gc --minify --baseURL "${BASE_URL}"
+          node scripts/encode-plus-urls.mjs public "${BASE_URL}"
+
+      - name: Deploy to Aliyun ECS via rsync
+        env:
+          ECS_HOST: ${{ secrets.ECS_HOST }}
+          ECS_USER: ${{ secrets.ECS_USER }}
+          ECS_SSH_KEY: ${{ secrets.ECS_SSH_KEY }}
+          ECS_PORT: ${{ secrets.ECS_PORT }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ECS_HOST}" ] || [ -z "${ECS_USER}" ] || [ -z "${ECS_SSH_KEY}" ]; then
+            echo "::error::Missing required GitHub Secrets: ECS_HOST, ECS_USER, or ECS_SSH_KEY."
+            exit 1
+          fi
+
+          PORT="${ECS_PORT:-22}"
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "${ECS_SSH_KEY}" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+
+          ssh-keyscan -p "${PORT}" -H "${ECS_HOST}" >> ~/.ssh/known_hosts 2>/dev/null
+
+          ssh -i ~/.ssh/id_deploy -p "${PORT}" "${ECS_USER}@${ECS_HOST}" "mkdir -p ${REMOTE_DIR}"
+          rsync -avz --delete \
+            -e "ssh -i ~/.ssh/id_deploy -p ${PORT}" \
+            ./public/ \
+            "${ECS_USER}@${ECS_HOST}:${REMOTE_DIR}"
