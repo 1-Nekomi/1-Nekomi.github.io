@@ -700,7 +700,7 @@ outdate:
 
 # ICP 备案
 icp:
-  icpnumber: "渝ICP备2026033073号" # ICP备案号
+  icpnumber: "渝ICP备2026033073号-1" # ICP备案号
   beian: # 网安备案号
   recordcode: # 网安备案链接中的recordcode参数
 
