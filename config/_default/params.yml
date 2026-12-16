@@ -826,7 +826,7 @@ player:
     # https://github.com/metowolf/MetingJS
     # if you want to use meting, please enable aplayer first
     enable: true
-    meting_api: https://meting-lake.vercel.app/api?server=netease&type=playlist&id=18346603734 # custom api
+    meting_api: https://music.nekomi.com.cn/api?server=:server&type=:type&id=:id&r=:r # custom api
     options:
       id: 18346603734
       server: netease
